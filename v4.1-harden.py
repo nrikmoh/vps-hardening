@@ -1672,32 +1672,44 @@ def port_listening(runner: CommandRunner, port: str) -> bool:
             print(c(f"      {line}", Colour.DIM))
     return False
 
+
 def test_localhost_ssh(runner: CommandRunner, port: str,
                        user: str = "root") -> bool:
-    """Verify sshd is answering on the given port.
+    """Verify sshd is answering on the given port using a single plain TCP
+    connection and reading the SSH banner.
 
-    Uses ssh-keyscan (no authentication required), so we are not testing
-    the login of an account the same run may have just forbidden from
-    logging in. The `user` kwarg is kept for call-site compatibility and
-    is deliberately unused.
+    Does NOT use ssh-keyscan: that opens 3 parallel connections (one per
+    host key type) which trips PerSourceMaxStartups=3 and MaxStartups in
+    the hardened drop-in, and it offers ECDSA host key types that the
+    drop-in's HostKeyAlgorithms deliberately excludes — so ssh-keyscan
+    always fails against our own hardened config even when sshd is healthy.
     """
-    if not runner.exists("ssh-keyscan"):
-        log().warn_ui("ssh-keyscan not present; skipping connect test.")
+    if runner.dry_run:
+        log().info_ui("Dry-run: skipping localhost TCP banner test.")
         return True
-    res = runner.run(
-        ["ssh-keyscan", "-T", "5", "-p", port, "127.0.0.1"],
-        check=False, timeout=15,
-    )
-    stdout = res.stdout or ""
-    stderr = res.stderr or ""
-    if res.returncode == 0 and "ssh-" in stdout:
-        return True
-    log().warn_ui(
-        f"ssh-keyscan failed on port {port} (rc={res.returncode}): "
-        f"{stderr.strip()}"
-    )
-    return False
 
+    try:
+        s = socket.create_connection(("127.0.0.1", int(port)), timeout=5)
+        try:
+            s.settimeout(5)
+            banner = s.recv(256)
+        finally:
+            s.close()
+    except Exception as e:
+        log().warn_ui(f"TCP connect to 127.0.0.1:{port} failed: {e}")
+        return False
+
+    if not banner.startswith(b"SSH-"):
+        log().warn_ui(
+            f"Unexpected banner on port {port}: {banner[:64]!r}"
+        )
+        return False
+
+    log().ok(
+        f"SSH banner on port {port}: "
+        f"{banner.decode(errors='replace').strip()}"
+    )
+    return True
 
 
 def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
