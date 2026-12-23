@@ -1591,31 +1591,32 @@ def port_listening(runner: CommandRunner, port: str) -> bool:
     out = runner.capture(["ss", "-tln"])
     return bool(re.search(rf":{port}\b", out))
 
-
 def test_localhost_ssh(runner: CommandRunner, port: str,
                        user: str = "root") -> bool:
-    """Attempt a non-interactive SSH login to localhost on the given port."""
-    if not runner.exists("ssh"):
-        log().warn_ui("ssh client not present; skipping localhost connect test.")
+    """Verify sshd is answering on the given port.
+
+    Uses ssh-keyscan (no authentication required), so we are not testing
+    the login of an account the same run may have just forbidden from
+    logging in. The `user` kwarg is kept for call-site compatibility and
+    is deliberately unused.
+    """
+    if not runner.exists("ssh-keyscan"):
+        log().warn_ui("ssh-keyscan not present; skipping connect test.")
         return True
-    res = runner.run([
-        "ssh",
-        "-p", port,
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ConnectTimeout=5",
-        f"{user}@127.0.0.1",
-        "true",
-    ], check=False, timeout=15)
-    # Accept any of: exit 0 (key auth worked), or auth failure (still proves sshd is up)
+    res = runner.run(
+        ["ssh-keyscan", "-T", "5", "-p", port, "127.0.0.1"],
+        check=False, timeout=15,
+    )
+    stdout = res.stdout or ""
     stderr = res.stderr or ""
-    if res.returncode == 0:
+    if res.returncode == 0 and "ssh-" in stdout:
         return True
-    # If sshd is reachable we will see "Permission denied" — that's fine
-    if "Permission denied" in stderr or "publickey" in stderr:
-        return True
+    log().warn_ui(
+        f"ssh-keyscan failed on port {port} (rc={res.returncode}): "
+        f"{stderr.strip()}"
+    )
     return False
+
 
 
 def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
