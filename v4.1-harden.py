@@ -1573,6 +1573,15 @@ def apply_sshd_dropin(port: str, *, password_auth: bool, allow_root: bool) -> No
 
 
 def sshd_test(runner: CommandRunner) -> bool:
+    # Ubuntu 24.04 socket activation removes /run/sshd when no ssh@.service
+    # instance is running. sshd -t fails with "Missing privilege separation
+    # directory" in that state even though the config is valid. Recreate it
+    # before validating.
+    if not runner.dry_run:
+        try:
+            os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
+        except OSError as e:
+            log().debug(f"Could not create /run/sshd: {e}")
     res = runner.run(["sshd", "-t"], check=False)
     return res.returncode == 0
 
