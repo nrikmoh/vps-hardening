@@ -1723,7 +1723,9 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                     # Generated: {_dt.datetime.now().isoformat(timespec='seconds')}
                     [Socket]
                     ListenStream=
-                    ListenStream={new_port}
+                    ListenStream=0.0.0.0:{new_port}
+                    ListenStream=[::]:{new_port}
+                    BindIPv6Only=both
                 """))
                 os.chmod(socket_override, 0o644)
             runner.run(["systemctl", "daemon-reload"], check=False)
