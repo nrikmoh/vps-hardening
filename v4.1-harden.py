@@ -1016,9 +1016,21 @@ class TelegramNotifier:
         if self.runner.dry_run:
             log().info(f"[DRY-RUN] would send Telegram message: {text[:80]}...")
             return True
+
+        # Telegram hard limit is 4096 chars. Truncate conservatively and strip
+        # any dangling tag so parse_mode=HTML stays valid.
+        payload_text = text
+        if len(payload_text) > 3900:
+            payload_text = payload_text[:3900]
+            last_lt = payload_text.rfind("<")
+            last_gt = payload_text.rfind(">")
+            if last_lt > last_gt:
+                payload_text = payload_text[:last_lt]
+            payload_text += "…"
+
         payload = json.dumps({
             "chat_id": self.cfg.chat_id,
-            "text": text[:4000],
+            "text": payload_text,
             "parse_mode": parse_mode,
             "disable_notification": silent,
         }).encode("utf-8")
@@ -1030,9 +1042,31 @@ class TelegramNotifier:
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return 200 <= resp.status < 300
+        except urllib.error.HTTPError as e:
+            if e.code == 400 and parse_mode:
+                log().warn_ui("Telegram HTML send failed (400); retrying as plain text.")
+                payload = json.dumps({
+                    "chat_id": self.cfg.chat_id,
+                    "text": text[:4000],
+                    "disable_notification": silent,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    self._api_url("sendMessage"),
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return 200 <= resp.status < 300
+                except Exception as e2:
+                    log().warn_ui(f"Telegram send failed again: {e2}")
+                    return False
+            log().warn_ui(f"Telegram send failed: {e}")
+            return False
         except Exception as e:
             log().warn_ui(f"Telegram send failed: {e}")
             return False
+ 
 
     def test(self) -> bool:
         return self.send(
@@ -1590,19 +1624,53 @@ def sshd_test(runner: CommandRunner) -> bool:
     return res.returncode == 0
 
 
+def ssh_socket_active(runner: CommandRunner) -> bool:
+    """True if SSH is currently served by systemd socket activation."""
+    if runner.dry_run:
+        return pathlib.Path("/lib/systemd/system/ssh.socket").exists()
+    return runner.capture(["systemctl", "is-active", "ssh.socket"]).strip() == "active"
+
+
+def switch_ssh_to_service_activation(runner: CommandRunner) -> bool:
+    """On Ubuntu 24.04+ SSH is socket-activated by default, which makes the
+    Port directive in sshd_config non-authoritative. Disable the socket and
+    enable ssh.service so Port takes effect. Idempotent. Returns True if a
+    switch was performed.
+    """
+    if not ssh_socket_active(runner):
+        return False
+    log().step("SSH is socket-activated — switching to ssh.service so the "
+               "Port directive takes effect")
+    runner.run(["systemctl", "disable", "--now", "ssh.socket"], check=False)
+    runner.run(["systemctl", "enable", "ssh.service"], check=False)
+    return True
+
+
 def restart_ssh(runner: CommandRunner) -> None:
-    # Ubuntu 24.04+ may use socket activation
-    if pathlib.Path("/lib/systemd/system/ssh.socket").exists() or \
-       pathlib.Path("/etc/systemd/system/ssh.socket.d").exists():
+    """Restart SSH in a way that works for both service- and socket-activated setups."""
+    if ssh_socket_active(runner):
+        # The socket unit owns the listening port. Do NOT touch ssh.service —
+        # restarting it while the socket is active can fail or fight the socket.
         runner.run(["systemctl", "daemon-reload"], check=False)
         runner.run(["systemctl", "restart", "ssh.socket"], check=False)
-    runner.run(["systemctl", "restart", "ssh"], check=False)
-    runner.run(["systemctl", "restart", "sshd"], check=False)
+        return
+    # Traditional service model (Debian, Ubuntu 20.04/22.04, or 24.04 after
+    # the socket has been disabled by switch_ssh_to_service_activation).
+    res = runner.run(["systemctl", "restart", "ssh"], check=False)
+    if res.returncode != 0:
+        runner.run(["systemctl", "restart", "sshd"], check=False)
 
 
 def port_listening(runner: CommandRunner, port: str) -> bool:
     out = runner.capture(["ss", "-tln"])
-    return bool(re.search(rf":{port}\b", out))
+    if re.search(rf":{port}\b", out):
+        return True
+    # Diagnostic: show what SSH is actually listening on
+    log().warn_ui(f"Port {port} not found. Current TCP listeners:")
+    for line in out.splitlines():
+        if "LISTEN" in line:
+            print(c(f"      {line}", Colour.DIM))
+    return False
 
 def test_localhost_ssh(runner: CommandRunner, port: str,
                        user: str = "root") -> bool:
@@ -1715,34 +1783,24 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             log().err_ui("sshd -t failed after writing drop-in.")
             raise HardeningError("sshd configuration is invalid; rolled back automatically.")
 
-        # 4b) Socket activation (Ubuntu 24.04+): when ssh.socket is in use the
-        #     Port directive in sshd_config is IGNORED — the listen port lives
-        #     in the socket unit. Write an override drop-in so the new port is
-        #     actually used. The empty ListenStream first clears the built-in
-        #     default (22), otherwise both ports would stay open.
-        socket_activated = pathlib.Path("/lib/systemd/system/ssh.socket").exists()
-        if socket_activated:
-            log().step("Socket-activated SSH detected — writing ssh.socket port override")
-            SSH_SOCKET_OVERRIDE_DIR.mkdir(parents=True, exist_ok=True)
-            os.chmod(SSH_SOCKET_OVERRIDE_DIR, 0o755)
-            socket_override = SSH_SOCKET_OVERRIDE_DIR / "override.conf"
-            if socket_override.exists():
-                bm.backup_file(socket_override)
-            else:
-                bm.register_delete_on_rollback(socket_override)
-            if not _dry_skip(str(socket_override)):
-                socket_override.write_text(textwrap.dedent(f"""\
-                    # VPS Hardening v4 — SSH listen port (socket activation)
-                    # Generated: {_dt.datetime.now().isoformat(timespec='seconds')}
-                    [Socket]
-                    ListenStream=
-                    ListenStream=0.0.0.0:{new_port}
-                    ListenStream=[::]:{new_port}
-                    BindIPv6Only=both
-                """))
-                os.chmod(socket_override, 0o644)
-            runner.run(["systemctl", "daemon-reload"], check=False)
-            log().ok(f"ssh.socket override written (ListenStream={new_port}).")
+        # 4b) Socket activation (Ubuntu 24.04+): while ssh.socket owns the
+        #     listening port, the Port directive in sshd_config is ignored and
+        #     sshd-socket-generator can override a manual socket drop-in on
+        #     every daemon-reload. The portable fix is to disable socket
+        #     activation so ssh.service honours `Port` directly.
+        if switch_ssh_to_service_activation(runner):
+            log().ok("Switched from ssh.socket to ssh.service.")
+
+            def _restore_socket_activation() -> None:
+                runner.run(["systemctl", "disable", "--now", "ssh.service"], check=False)
+                runner.run(["systemctl", "enable", "--now", "ssh.socket"], check=False)
+            bm.register_undo("re-enable ssh.socket", _restore_socket_activation)
+
+            stale = SSH_SOCKET_OVERRIDE_DIR / "override.conf"
+            if stale.exists():
+                bm.backup_file(stale)
+                if not _dry_skip(str(stale)):
+                    stale.unlink()
 
         # 5) Restart SSH
         log().step("Restarting SSH service")
