@@ -3258,7 +3258,7 @@ def setup_fwknop(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
 #   * A manual verification step before finalizing
 # ---------------------------------------------------------------------------
 
-GA_PAM_LINE = "auth required pam_google_authenticator.so nullok"
+GA_PAM_LINE = "auth required pam_google_authenticator.so"
 
 
 def totp_installed(runner: CommandRunner) -> bool:
@@ -3334,17 +3334,44 @@ def enable_totp_in_pam(runner: CommandRunner) -> None:
     pam_sshd = pathlib.Path("/etc/pam.d/sshd")
     bm.backup_file(pam_sshd)
     txt = pam_sshd.read_text()
-    if "pam_google_authenticator.so" in txt:
-        log().info_ui("pam_google_authenticator.so already present in /etc/pam.d/sshd.")
+
+    has_totp = "pam_google_authenticator.so" in txt
+    has_common_auth = bool(
+        re.search(r'^\s*@include\s+common-auth\b', txt, re.MULTILINE)
+    )
+
+    if has_totp and not has_common_auth:
+        log().info_ui(
+            "TOTP already configured in /etc/pam.d/sshd (password prompt disabled)."
+        )
         return
-    # Insert the line at the top of the auth section
+
     new_txt = txt
     if not new_txt.endswith("\n"):
         new_txt += "\n"
-    new_txt = GA_PAM_LINE + "\n" + new_txt
+
+    if not has_totp:
+        # Prepend the TOTP line at the top of the auth stack
+        new_txt = GA_PAM_LINE + "\n" + new_txt
+
+    if has_common_auth:
+        # Remove the Unix password prompt from keyboard-interactive.
+        #
+        # With AuthenticationMethods publickey,keyboard-interactive, PAM runs
+        # the entire sshd stack — @include common-auth brings in pam_unix.so
+        # which asks "Password:". A key-only user has no password, so login
+        # becomes impossible. TOTP is the *second* factor, not a replacement
+        # for a missing first one, so common-auth must be disabled here.
+        new_txt = re.sub(
+            r'^(\s*@include\s+common-auth\b.*)$',
+            r'# \1  # disabled by vps-hardening: key + TOTP only, no Unix password',
+            new_txt,
+            flags=re.MULTILINE,
+        )
+
     pam_sshd.write_text(new_txt)
     os.chmod(pam_sshd, 0o644)
-    log().ok("PAM updated for TOTP.")
+    log().ok("PAM updated for TOTP (Unix password prompt disabled).")
 
 
 def enable_totp_in_sshd(runner: CommandRunner) -> None:
@@ -3356,6 +3383,9 @@ def enable_totp_in_sshd(runner: CommandRunner) -> None:
         bm.backup_file(totp_dropin)
     totp_dropin.write_text(textwrap.dedent("""\
         # VPS Hardening v4 — TOTP 2FA
+        # Key + TOTP only. Password auth is explicitly disabled here so no
+        # other drop-in can re-enable it and defeat the 2FA model.
+        PasswordAuthentication no
         KbdInteractiveAuthentication yes
         AuthenticationMethods publickey,keyboard-interactive
     """))
@@ -3367,6 +3397,17 @@ def setup_totp_2fa(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                    notifier: TelegramNotifier) -> None:
     log().section("Module 12 — SSH TOTP 2FA")
 
+    # TOTP is a SECOND factor. If the first factor (SSH key) isn't present,
+    # enabling 2FA would ask for a password the user deliberately doesn't have
+    # — that's exactly the lockout we hit. Verify the key exists first.
+    target_home = (pathlib.Path(f"/home/{target_user}")
+                   if target_user != "root" else pathlib.Path("/root"))
+    auth_keys = target_home / ".ssh" / "authorized_keys"
+    if not (auth_keys.is_file() and auth_keys.stat().st_size > 0):
+        log().err_ui(f"No SSH public key for {target_user} at {auth_keys}")
+        log().err_ui("TOTP requires working publickey auth first. Aborting.")
+        return
+                    
     if not prompt_yes_no(
         "Enable TOTP 2FA for SSH (requires a working authenticator app)?",
         default=False,
