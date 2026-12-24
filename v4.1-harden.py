@@ -3281,13 +3281,15 @@ def install_google_authenticator(runner: CommandRunner) -> None:
 
 def setup_totp_for_user(runner: CommandRunner, username: str) -> bool:
     """Run google-authenticator as the user via sudo -u."""
-    if _dry_skip(f"{ga_file} (TOTP secret)"): return True
     log().step(f"Setting up TOTP for user {username}")
     # The google-authenticator tool is interactive; we write a config file
     # directly instead by generating a secret and instructing the user to
     # scan a QR manually. This is safer than driving an interactive TUI.
     home = pathlib.Path(f"/home/{username}") if username != "root" else pathlib.Path("/root")
     ga_file = home / ".google_authenticator"
+
+    if _dry_skip(f"{ga_file} (TOTP secret)"):
+        return True
 
     if ga_file.exists():
         log().info_ui(f"{ga_file} already exists; skipping secret regeneration.")
