@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.0
+VPS Hardening Script v4.1
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -796,6 +796,15 @@ def preflight(runner: CommandRunner, opts: RunOptions) -> SystemInfo:
     check_internet(runner)
     console_reminder(info)
 
+    # Warn early about host-level default-deny firewalls so port changes
+    # don't silently strand the user later (common on Oracle images).
+    if (not info.has_ufw and runner.exists("iptables")
+            and _iptables_input_has_terminal_deny(runner)):
+        log().warn_ui("Host iptables default-deny firewall detected "
+                      "(typical of Oracle Cloud images).")
+        log().info_ui("The script will open required ports automatically and "
+                      "persist them to /etc/iptables/rules.v4.")
+ 
     print()
     log().ok("Pre-flight checks passed.")
     return info
@@ -1474,6 +1483,100 @@ def run_quiet(argv: list[str]) -> str:
         return ""
 
 
+# ---------------------------------------------------------------------------
+# Host firewall helpers (provider-agnostic)
+# ---------------------------------------------------------------------------
+#
+# Different VPS images ship different host firewalls:
+#   * UFW (Ubuntu default, when installed and active)
+#   * Raw iptables with a terminal REJECT/DROP rule — Oracle Ubuntu images,
+#     some marketplace images. Only tcp/22 is pre-allowed and the ruleset is
+#     persisted in /etc/iptables/rules.v4
+#
+# open_host_port() opens a port in whichever firewall is actually present
+# and registers a matching undo action on the rollback stack.
+# ---------------------------------------------------------------------------
+
+IPTABLES_RULES_V4 = pathlib.Path("/etc/iptables/rules.v4")
+
+
+def _iptables_input_has_terminal_deny(runner: CommandRunner) -> bool:
+    """True if INPUT ends in a catch-all DROP/REJECT (or its policy is deny)."""
+    out = runner.capture(["iptables", "-S", "INPUT"])
+    if not out:
+        return False
+    lines = out.splitlines()
+    if any(l.startswith("-P INPUT") and ("DROP" in l or "REJECT" in l) for l in lines):
+        return True
+    return any(re.search(r"-A INPUT\b.*-j (DROP|REJECT)\b", l) for l in lines)
+
+
+def _iptables_allows(runner: CommandRunner, port: str, proto: str) -> bool:
+    res = runner.run(
+        ["iptables", "-C", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"],
+        check=False, timeout=15,
+    )
+    return res.returncode == 0
+
+
+def _persist_iptables(runner: CommandRunner, bm: BackupManager) -> None:
+    """Persist rules to /etc/iptables/rules.v4 when that file is in use."""
+    if not IPTABLES_RULES_V4.parent.is_dir():
+        return  # no iptables-persistent style persistence on this image
+    bm.backup_file(IPTABLES_RULES_V4)
+    out = runner.capture(["iptables-save"])
+    if not out or _dry_skip(str(IPTABLES_RULES_V4)):
+        return
+    IPTABLES_RULES_V4.write_text(out + "\n")
+    os.chmod(IPTABLES_RULES_V4, 0o600)
+    log().ok(f"Saved iptables rules to {IPTABLES_RULES_V4}")
+
+
+def open_host_port(runner: CommandRunner, bm: BackupManager, info: SystemInfo,
+                   port: str, proto: str = "tcp") -> None:
+    """Open *port* in whichever host firewall is present. Rollback-aware."""
+    if runner.dry_run:
+        print(c(f"      [dry-run] would allow {proto}/{port} in host firewall", Colour.DIM))
+        log().info(f"[DRY-RUN] would allow {proto}/{port} in host firewall")
+        return
+
+    # 1) UFW (only if installed AND active)
+    if info.has_ufw and "Status: active" in runner.capture(["ufw", "status"]):
+        if proto == "tcp":
+            log().step(f"Opening UFW for TCP/{port} (rate-limited)")
+            runner.run(["ufw", "limit", f"{port}/tcp"], check=False)
+            bm.register_undo(
+                f"close ufw {port}/tcp",
+                lambda: runner.run(["ufw", "delete", "limit", f"{port}/tcp"], check=False),
+            )
+        else:
+            log().step(f"Opening UFW for {proto}/{port}")
+            runner.run(["ufw", "allow", f"{port}/{proto}"], check=False)
+            bm.register_undo(
+                f"close ufw {port}/{proto}",
+                lambda: runner.run(["ufw", "delete", "allow", f"{port}/{proto}"], check=False),
+            )
+        return
+
+    # 2) Raw iptables with a default-deny tail (Oracle Ubuntu images, etc.)
+    if not runner.exists("iptables"):
+        return
+    if not _iptables_input_has_terminal_deny(runner):
+        return  # permissive host firewall — nothing needed
+    if _iptables_allows(runner, port, proto):
+        return
+    log().step(f"Host iptables default-deny detected — adding ACCEPT for {proto}/{port}")
+    runner.run(["iptables", "-I", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])
+    _persist_iptables(runner, bm)
+    bm.register_undo(
+        f"remove iptables ACCEPT {proto}/{port}",
+        lambda: runner.run(
+            ["iptables", "-D", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"],
+            check=False),
+    )
+
+
+
 def provider_open_port_instructions(info: SystemInfo, port: str) -> None:
     """Print provider-specific instructions for opening a port."""
     log().subsection(f"Action required: open port {port} in your provider firewall")
@@ -1773,17 +1876,10 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         # 1) Provider firewall confirmation
         provider_open_port_instructions(info, new_port)
 
-        # 2) Backup UFW rules, then open new port WITHOUT closing old
-        if info.has_ufw:
-            ufw_status = runner.capture(["ufw", "status"])
-            ufw_active = "Status: active" in ufw_status
-            if ufw_active:
-                log().step(f"Opening UFW for TCP/{new_port} (old port {old_port} kept open)")
-                runner.run(["ufw", "limit", f"{new_port}/tcp"], check=False)
-                bm.register_undo(
-                    f"close ufw {new_port}/tcp",
-                    lambda: runner.run(["ufw", "delete", "limit", f"{new_port}/tcp"], check=False),
-                )
+        # 2) Open the new port in the HOST firewall (UFW or raw iptables),
+        #    WITHOUT closing the old port.
+        open_host_port(runner, bm, info, new_port, "tcp")
+     
 
         # 3) Write drop-in with the new port (and chosen auth posture)
         log().step("Writing SSH drop-in configuration")
@@ -2877,14 +2973,11 @@ def setup_wireguard(runner: CommandRunner, opts: RunOptions,
 
     log().ok(f"WireGuard {cfg['iface']} is up.")
 
-    # Open UDP port in UFW
+    # Open UDP port in whatever host firewall is present
+    open_host_port(runner, bm, info, str(cfg['port']), "udp")
+
     if info.has_ufw:
-        log().step(f"Opening udp/{cfg['port']} in UFW")
-        runner.run(["ufw", "allow", f"{cfg['port']}/udp"], check=False)
-        bm.register_undo(
-            f"close ufw {cfg['port']}/udp",
-            lambda: runner.run(["ufw", "delete", "allow", f"{cfg['port']}/udp"], check=False),
-        )
+     
         # UFW's default routed policy is DENY, which silently drops ALL
         # forwarded VPN traffic. Allow forwarding between the tunnel and the
         # physical interface, plus traffic arriving on the tunnel itself.
@@ -3128,11 +3221,17 @@ def setup_fwknop(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         )
         return {"spa_key": spa_key, "hmac_key": hmac_key, "port": ssh_port, "closed_public": False}
 
-    # Only now close public SSH in UFW
+                  
+                  # Only now close public SSH in the host firewall
     if info.has_ufw:
         log().step(f"Closing public tcp/{ssh_port} in UFW")
         runner.run(["ufw", "delete", "limit", f"{ssh_port}/tcp"], check=False)
         runner.run(["ufw", "delete", "allow", f"{ssh_port}/tcp"], check=False)
+    # Also remove any raw iptables ACCEPT added for the public SSH port
+    if runner.exists("iptables"):
+        runner.run(["iptables", "-D", "INPUT", "-p", "tcp", "--dport", ssh_port,
+                    "-j", "ACCEPT"], check=False)
+        _persist_iptables(runner, backup())
         bm = backup()
         bm.register_undo(
             f"reopen ufw {ssh_port}/tcp",
