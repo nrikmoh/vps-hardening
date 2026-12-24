@@ -3859,7 +3859,7 @@ def install_aide(runner: CommandRunner) -> None:
         "-o", "Dpkg::Options::=--force-confdef",
         "-o", "Dpkg::Options::=--force-confold",
         "aide", "aide-common",
-    ], timeout=900)
+    ], timeout=1800)
 
 
 def write_aide_policy(runner: CommandRunner) -> None:
