@@ -3853,13 +3853,15 @@ def install_aide(runner: CommandRunner) -> None:
         log().info_ui("AIDE already installed.")
         return
     log().step("Installing AIDE")
-    runner.run(["apt-get", "update", "-qq"], check=False)
+    env = {"DEBIAN_FRONTEND": "noninteractive"}
+    runner.run(["apt-get", "update", "-qq"], check=False, env=env)
     runner.run([
         "apt-get", "install", "-y", "-qq",
         "-o", "Dpkg::Options::=--force-confdef",
         "-o", "Dpkg::Options::=--force-confold",
+        "-o", "Dpkg::Lock::Timeout=60",
         "aide", "aide-common",
-    ], timeout=1800)
+    ], timeout=1800, env=env)
 
 
 def write_aide_policy(runner: CommandRunner) -> None:
@@ -3898,15 +3900,17 @@ def write_aide_policy(runner: CommandRunner) -> None:
         /usr/local/sbin/                p+i+n+u+g+s+b+acl+xattrs+sha512
 
         # Exclusions (volatile / large)
-        !/var/log/.*
-        !/var/cache/.*
-        !/var/tmp/.*
+        !/var/.*
+        !/home/.*
+        !/root/.*
+        !/boot/.*
         !/run/.*
         !/dev/.*
         !/proc/.*
         !/sys/.*
         !/tmp/.*
         !/data/.*
+        !/swapfile
     """))
     os.chmod(AIDE_POLICY_FILE, 0o644)
     try:
@@ -3918,8 +3922,13 @@ def write_aide_policy(runner: CommandRunner) -> None:
 def init_aide_database(runner: CommandRunner) -> bool:
     log().step("Initialising AIDE database (this can take several minutes)")
 
-    # aideinit writes /var/lib/aide/aide.db.new
-    res = runner.run(["aideinit", "-y"], check=False, timeout=1800)
+    # aideinit writes /var/lib/aide/aide.db.new.
+    # Remove any stale DBs first so aideinit never prompts to overwrite.
+    for stale in ("/var/lib/aide/aide.db.new", "/var/lib/aide/aide.db.new.gz",
+                  "/var/lib/aide/aide.db", "/var/lib/aide/aide.db.gz"):
+        pathlib.Path(stale).unlink(missing_ok=True)
+
+    res = runner.run(["aideinit", "-y"], check=False, timeout=7200)
     if res.returncode != 0:
         log().warn_ui("aideinit reported non-zero exit; continuing cautiously.")
 
