@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.2.2 — account personalization and old SSH rule review (release candidate)
+
+- Add optional `personalize` module: new local sudo user, public key validation and protected password prompt; verify effective key-only SSH and independent access. Separate account expiry and explicitly confirmed removal of the already-expired default Ubuntu account, never the active user; retain home files and reject live processes. Account management is not a general rollback mechanism.
+- Add optional `ssh-cleanup` module under timed network recovery: inspect old and active SSH ports, remove only exact obsolete TCP allow rules from recognized raw iptables INPUT chains with existing persistence, confirm fresh login; cloud rules remain manual.
+- Audit configured SSH ports and local TCP/22 listener/legacy IPv4 allow evidence separately; warn and obtain additional confirmation for unrestricted host admin CIDRs.
+- Correct version banner, hide Telegram chat ID input, refuse terminal echo fallback and invalid Telegram credential saving, explicitly report failed verification/declined LUKS and correct rootkit baseline messages. Other legacy module returns still require verification.
+- 17 new local regression tests (77 total). Record sanitized v4.2.1 user-reported OCI test evidence without secrets; v4.2.2 VM and CI testing pending.
+
 ## v4.2.1 — guided-menu release candidate
 
 - No-argument interactive menu with provider-specific console, storage and cloud-firewall guidance.

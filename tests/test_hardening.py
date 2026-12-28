@@ -205,6 +205,127 @@ class GuidedMenuTests(Base):
         self.assertIn("second independent SSH login",out.getvalue())
 
 
+class PersonalizationAndCleanupTests(Base):
+    def test_username_and_key_validation(self):
+        self.assertTrue(h.valid_personal_username("moh_admin"))
+        for user in ("root","ubuntu","daemon","--force","a/b","A","a b"):
+            self.assertFalse(h.valid_personal_username(user))
+        self.assertTrue(h.public_key_line("ssh-ed25519 YWJj workstation"))
+        self.assertFalse(h.public_key_line("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        self.assertFalse(h.public_key_line("command=bad ssh-ed25519 YWJj"))
+        self.assertFalse(h.public_key_line("ssh-ed25519 YWJj\nssh-ed25519 YWJj"))
+
+    def test_key_install_is_private_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);account=mock.Mock(pw_uid=os.getuid(),pw_gid=os.getgid())
+            h.install_new_admin_key(home,account,"ssh-ed25519 YWJj example")
+            self.assertEqual(stat.S_IMODE((home/".ssh").stat().st_mode),0o700)
+            auth=home/".ssh"/"authorized_keys"
+            self.assertEqual(stat.S_IMODE(auth.stat().st_mode),0o600)
+            self.assertEqual(auth.read_text(),"ssh-ed25519 YWJj example\n")
+            with self.assertRaises(h.HardeningError): h.install_new_admin_key(home,account,"replacement")
+            self.assertEqual(auth.read_text(),"ssh-ed25519 YWJj example\n")
+
+    def test_key_install_refuses_existing_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);home=root/"home";home.mkdir();target=root/"target";target.mkdir()
+            (home/".ssh").symlink_to(target,target_is_directory=True)
+            account=mock.Mock(pw_uid=os.getuid(),pw_gid=os.getgid())
+            with self.assertRaises(h.HardeningError): h.install_new_admin_key(home,account,"ssh-ed25519 YWJj")
+            self.assertFalse((target/"authorized_keys").exists())
+
+    def test_retire_refuses_current_ubuntu_operator(self):
+        runner=mock.Mock();account=mock.Mock(pw_uid=1000)
+        with mock.patch.dict(os.environ,{"SUDO_USER":"ubuntu"}), mock.patch.object(h,"local_account",return_value=account):
+            with self.assertRaises(h.HardeningError): h.retire_ubuntu(runner,h.RunOptions(modules="personalize"),h.SystemInfo(os_id="ubuntu"),"29872")
+        runner.run.assert_not_called()
+
+    def test_retire_refuses_combined_run(self):
+        runner=mock.Mock()
+        with self.assertRaises(h.HardeningError): h.retire_ubuntu(runner,h.RunOptions(modules="personalize,ssh"),h.SystemInfo(os_id="ubuntu"),"29872")
+        runner.run.assert_not_called()
+
+    def test_retire_refuses_running_default_user_process(self):
+        runner=mock.Mock();runner.run.side_effect=[h.CommandResult([],0,"sudo"),h.CommandResult([],0,"usepam yes"),h.CommandResult([],0,"123\n")]
+        accounts={"ubuntu":mock.Mock(pw_uid=1000),"moh":mock.Mock(pw_uid=1001)}
+        with mock.patch.dict(os.environ,{"SUDO_USER":"moh"}),mock.patch.object(h,"local_account",side_effect=accounts.get):
+            with self.assertRaises(h.HardeningError): h.retire_ubuntu(runner,h.RunOptions(modules="personalize"),h.SystemInfo(os_id="ubuntu"),"29872")
+        self.assertFalse(any(call.args[0][0] in ("chage","userdel") for call in runner.run.call_args_list))
+
+    def test_delete_refuses_unexpired_account(self):
+        runner=mock.Mock();runner.run.side_effect=[h.CommandResult([],0,"sudo"),h.CommandResult([],0,"usepam yes"),h.CommandResult([],1,"")]
+        accounts={"ubuntu":mock.Mock(pw_uid=1000),"moh":mock.Mock(pw_uid=1001)}
+        with mock.patch.dict(os.environ,{"SUDO_USER":"moh"}),mock.patch.object(h,"local_account",side_effect=accounts.get),mock.patch.object(h,"verify_new_admin",return_value=True),mock.patch.object(h,"old_account_expiry",return_value=""),mock.patch.object(h,"prompt_yes_no",return_value=True):
+            with self.assertRaises(h.HardeningError): h.retire_ubuntu(runner,h.RunOptions(modules="personalize"),h.SystemInfo(os_id="ubuntu"),"29872",delete=True)
+        self.assertFalse(any(call.args[0][0]=="userdel" for call in runner.run.call_args_list))
+
+    def test_old_ssh_rule_parser_limits_exact_single_port_allow(self):
+        cases=["-A INPUT -p tcp -m state --state NEW -m tcp --dport 22 -j ACCEPT","-A INPUT -s 192.0.2.1/32 -p tcp -m tcp --dport 22 -j ACCEPT"]
+        for rule in cases: self.assertIsNotNone(h.simple_tcp_allow(rule,"22"))
+        for rule in ["-A INPUT -p tcp --dport 22:24 -j ACCEPT","-A INPUT -m multiport --dports 22,80 -j ACCEPT","-A INPUT -p udp --dport 22 -j ACCEPT","-A INPUT -p tcp --dport 22 -j CUSTOM","-A INPUT -p tcp ! --dport 22 -j ACCEPT","-A INPUT -p tcp --dport 22 -m comment --comment admin -j ACCEPT"]:
+            self.assertIsNone(h.simple_tcp_allow(rule,"22"),rule)
+
+    def test_cleanup_refuses_if_old_listener_exists(self):
+        runner=mock.Mock();runner.run.side_effect=[h.CommandResult([],0,"port 29872\n"),h.CommandResult([],0,"LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:29872 0.0.0.0:*\n")]
+        with mock.patch.object(h,"prompt_input",return_value="22"),contextlib.redirect_stdout(io.StringIO()):
+            status=h.cleanup_old_ssh(runner,h.SystemInfo(),"29872")
+        self.assertIn("review",status);self.assertEqual(runner.run.call_count,2)
+
+    def test_cleanup_refuses_to_remove_current_port(self):
+        runner=mock.Mock()
+        with mock.patch.object(h,"prompt_input",return_value="22"),contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn("skipped",h.cleanup_old_ssh(runner,h.SystemInfo(),"22"))
+        runner.run.assert_not_called()
+
+    def test_cleanup_removes_only_exact_rule_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"rules.v4";path.write_text("existing")
+            runner=mock.Mock();runner.exists.side_effect=lambda x:x=="iptables"
+            candidate="-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT";other="-A INPUT -p tcp --dport 80 -j ACCEPT"
+            def command(args,**kw):
+                if args==["sshd","-T"]: return h.CommandResult(args,0,"port 29872\n")
+                if args==["ss","-H","-ltn"]: return h.CommandResult(args,0,"LISTEN 0 128 0.0.0.0:29872 0.0.0.0:*\n")
+                if args==["iptables","-S","INPUT"]: return h.CommandResult(args,0,candidate+"\n"+other)
+                if args[0]=="iptables-save": return h.CommandResult(args,0,"*filter\n"+other+"\nCOMMIT\n")
+                if args[1]=="-C": return h.CommandResult(args,1)
+                return h.CommandResult(args,0)
+            runner.run.side_effect=command
+            with mock.patch.object(h,"IPTABLES_RULES_V4",path),mock.patch.object(h,"firewall_kind",return_value="iptables"),mock.patch.object(h,"prompt_input",return_value="22"),mock.patch.object(h,"prompt_yes_no",return_value=True),contextlib.redirect_stdout(io.StringIO()):
+                self.assertIn("removed",h.cleanup_old_ssh(runner,h.SystemInfo(),"29872"))
+            deletes=[call.args[0] for call in runner.run.call_args_list if len(call.args[0])>1 and call.args[0][1]=="-D"]
+            self.assertEqual(deletes,[["iptables","-D","INPUT","-p","tcp","-m","tcp","--dport","22","-j","ACCEPT"]]);self.assertIn("--dport 80",path.read_text())
+
+    def test_unrestricted_cidr_needs_extra_consent(self):
+        with mock.patch.object(h,"admin_source_cidr",return_value=None),mock.patch.object(h,"prompt_input",return_value="0.0.0.0/0"),mock.patch.object(h,"prompt_yes_no",return_value=False),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(h.HardeningError):h.choose_admin_source()
+
+    def test_hidden_prompt_refuses_echo_fallback(self):
+        with mock.patch.object(h.getpass,"getpass",side_effect=h.getpass.GetPassWarning("no terminal")):
+            with self.assertRaises(h.HardeningError): h.hidden_input("secret")
+
+    def test_telegram_failed_verification_is_not_saved(self):
+        with mock.patch.object(h.TelegramConfig,"load",return_value=None),              mock.patch.object(h.TelegramConfig,"save",side_effect=AssertionError("unverified credential saved")),              mock.patch.object(h.TelegramNotifier,"verify_token",return_value=False),              mock.patch.object(h,"prompt_yes_no",return_value=True),              mock.patch.object(h,"hidden_input",side_effect=["123456789:"+"X"*35,"123456"]), contextlib.redirect_stdout(io.StringIO()):
+            result=h.setup_telegram(mock.Mock(),h.RunOptions(),h.SystemInfo())
+        self.assertEqual(result.status,"failed verification / not saved")
+
+    def test_luks_declined_reported_as_skipped(self):
+        with mock.patch.object(h,"prompt_yes_no",return_value=False),contextlib.redirect_stdout(io.StringIO()):
+            result=h.setup_luks(mock.Mock(),h.RunOptions(),h.SystemInfo(),mock.Mock())
+        self.assertEqual(result.status,"skipped / no volume created")
+
+    def test_admin_setup_requires_effective_key_only_ssh(self):
+        runner=mock.Mock();runner.run.return_value=h.CommandResult([],0,"passwordauthentication yes\nkbdinteractiveauthentication no\npubkeyauthentication yes\n")
+        with self.assertRaises(h.HardeningError): h.create_personal_admin(runner,"29872")
+        self.assertEqual(runner.run.call_args.args[0],["sshd","-T"])
+        runner.run.return_value=h.CommandResult([],0,"passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\n")
+        h.require_key_only_ssh(runner)
+
+    def test_new_modules_not_in_default_profiles(self):
+        for profile in ("balanced","minimal","maximum","docker"):
+            self.assertFalse({"personalize","ssh-cleanup"}&set(h.selected_modules(h.RunOptions(profile=profile))))
+        self.assertEqual(h.selected_modules(h.RunOptions(modules="personalize,ssh-cleanup")),["ssh-cleanup","personalize"])
+
+
 class BackupTests(Base):
     def test_first_snapshot_wins_and_restore_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
