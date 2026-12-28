@@ -1,0 +1,53 @@
+test_atomic_write_read_only_refused (test_hardening.BackupTests.test_atomic_write_read_only_refused) ... ok
+test_atomic_write_refuses_symlink (test_hardening.BackupTests.test_atomic_write_refuses_symlink) ... ok
+test_commit_prevents_rollback (test_hardening.BackupTests.test_commit_prevents_rollback) ... ok
+test_directory_snapshot_restores_child (test_hardening.BackupTests.test_directory_snapshot_restores_child) ... ok
+test_first_snapshot_wins_and_restore_mode (test_hardening.BackupTests.test_first_snapshot_wins_and_restore_mode) ... ok
+test_new_file_removed_on_rollback (test_hardening.BackupTests.test_new_file_removed_on_rollback) ... ok
+test_rollback_errors_recorded (test_hardening.BackupTests.test_rollback_errors_recorded) ... ok
+test_unchanged_write_skipped (test_hardening.BackupTests.test_unchanged_write_skipped) ... ok
+test_apt_update_cached_only_on_success (test_hardening.CommandTests.test_apt_update_cached_only_on_success) ... ok
+test_capture_failed_is_empty (test_hardening.CommandTests.test_capture_failed_is_empty) ... ok
+test_failed_apt_update_can_retry (test_hardening.CommandTests.test_failed_apt_update_can_retry) ... ok
+test_no_command_output_or_tokens_logged (test_hardening.CommandTests.test_no_command_output_or_tokens_logged) ... ok
+test_active_ufw_first (test_hardening.FirewallTests.test_active_ufw_first) ... ok
+test_admin_cidr_ipv6 (test_hardening.FirewallTests.test_admin_cidr_ipv6) ... ok
+test_cidr (test_hardening.FirewallTests.test_cidr) ... ok
+test_oci_preserves_raw_policy (test_hardening.FirewallTests.test_oci_preserves_raw_policy) ... ok
+test_aide_existing_baseline_is_not_deleted (test_hardening.ModuleRegressionTests.test_aide_existing_baseline_is_not_deleted) ... ok
+test_docker_merge_preserves_existing_fields (test_hardening.ModuleRegressionTests.test_docker_merge_preserves_existing_fields) ... ok
+test_luks_key_is_enrolled_and_tested (test_hardening.ModuleRegressionTests.test_luks_key_is_enrolled_and_tested) ... ok
+test_network_guard_arms_and_commits_with_independent_helper (test_hardening.ModuleRegressionTests.test_network_guard_arms_and_commits_with_independent_helper) ... ok
+test_raw_custom_input_policy_not_treated_as_unconditional_deny (test_hardening.ModuleRegressionTests.test_raw_custom_input_policy_not_treated_as_unconditional_deny) ... ok
+test_ssh_retains_existing_root_and_identity_settings (test_hardening.ModuleRegressionTests.test_ssh_retains_existing_root_and_identity_settings) ... ok
+test_virtualbox_is_not_oci (test_hardening.ModuleRegressionTests.test_virtualbox_is_not_oci) ... ok
+test_assume_yes_apply_rejected (test_hardening.PlanningTests.test_assume_yes_apply_rejected) ... ok
+test_audit_unknown_is_not_pass (test_hardening.PlanningTests.test_audit_unknown_is_not_pass) ... ok
+test_balanced_excludes_experimental (test_hardening.PlanningTests.test_balanced_excludes_experimental) ... ok
+test_cli_dry_run_json (test_hardening.PlanningTests.test_cli_dry_run_json) ... ok
+test_custom_selection_and_order (test_hardening.PlanningTests.test_custom_selection_and_order) ... ok
+test_dry_run_does_not_enter_apply (test_hardening.PlanningTests.test_dry_run_does_not_enter_apply) ... ok
+test_non_root_apply_denied_before_logger (test_hardening.PlanningTests.test_non_root_apply_denied_before_logger) ... ok
+test_overlapping_intrusion_engines_rejected (test_hardening.PlanningTests.test_overlapping_intrusion_engines_rejected) ... ok
+test_read_only_runner_rejects_mutation (test_hardening.PlanningTests.test_read_only_runner_rejects_mutation) ... ok
+test_skip_flags (test_hardening.PlanningTests.test_skip_flags) ... ok
+test_unknown_module_fails (test_hardening.PlanningTests.test_unknown_module_fails) ... ok
+test_aws_dmi (test_hardening.ProviderTests.test_aws_dmi) ... ok
+test_azure_cloud_init (test_hardening.ProviderTests.test_azure_cloud_init) ... ok
+test_cloud_init_overrides_generic_dmi (test_hardening.ProviderTests.test_cloud_init_overrides_generic_dmi) ... ok
+test_gcp_dmi (test_hardening.ProviderTests.test_gcp_dmi) ... ok
+test_generic_hyperv_is_not_azure (test_hardening.ProviderTests.test_generic_hyperv_is_not_azure) ... ok
+test_generic_kvm (test_hardening.ProviderTests.test_generic_kvm) ... ok
+test_guidance_matches_provider (test_hardening.ProviderTests.test_guidance_matches_provider) ... ok
+test_oci_dmi (test_hardening.ProviderTests.test_oci_dmi) ... ok
+test_override_updates_oracle_flag (test_hardening.ProviderTests.test_override_updates_oracle_flag) ... ok
+test_unknown_not_guessed (test_hardening.ProviderTests.test_unknown_not_guessed) ... ok
+test_committed_recovery_does_not_execute_commands (test_hardening.RecoveryTests.test_committed_recovery_does_not_execute_commands) ... ok
+test_recovery_restores_first_snapshot_and_is_idempotent (test_hardening.RecoveryTests.test_recovery_restores_first_snapshot_and_is_idempotent) ... ok
+test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source_compiles) ... ok
+test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
+
+----------------------------------------------------------------------
+Ran 48 tests in 1.270s
+
+OK

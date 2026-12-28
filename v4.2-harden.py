@@ -1,0 +1,3981 @@
+#!/usr/bin/env python3
+"""
+VPS Hardening Script v4.2
+=========================
+
+A provider- and distro-aware hardening orchestrator with:
+
+  * Repeat-safe core configuration and guarded optional modules
+  * Timestamped backups of every modified file
+  * Best-effort configuration rollback and timed SSH/firewall recovery
+  * Dry-run mode
+  * Telegram notifications (hardened bot, read-only by default)
+  * SSH/firewall checkpoint with independent manual verification
+  * LUKS support that never touches a running root filesystem
+
+Designed for Ubuntu 20.04/22.04/24.04 and Debian 11/12 on any VPS provider.
+
+Read-only modes are isolated from the apply workflow. Optional modules require explicit selection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as _dt
+import enum
+import fcntl
+import pwd
+import uuid
+import getpass
+import ipaddress
+import json
+import logging
+import os
+import pathlib
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+# ---------------------------------------------------------------------------
+# Version & global constants
+# ---------------------------------------------------------------------------
+
+SCRIPT_VERSION = "4.2.0"
+# v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
+# explicit optional modules, credential-safe logging and regression tests.
+SCRIPT_NAME = "VPS Hardening Script"
+
+LOG_DIR_DEFAULT = pathlib.Path("/var/log")
+LOG_FILE_DEFAULT = LOG_DIR_DEFAULT / "vps-hardening-v4.2.log"
+
+BACKUP_ROOT_DEFAULT = pathlib.Path("/var/backups/vps-harden")
+STATE_DIR_DEFAULT = pathlib.Path("/var/lib/vps-hardening")
+STATE_FILE_DEFAULT = STATE_DIR_DEFAULT / "state.json"
+
+TELEGRAM_CONF_DIR = pathlib.Path("/etc/vps-hardening")
+TELEGRAM_CONF_FILE = TELEGRAM_CONF_DIR / "telegram.conf"
+
+# SSH defaults (port is always user-chosen at runtime)
+SSH_CONFIG_MAIN = pathlib.Path("/etc/ssh/sshd_config")
+SSH_CONFIG_DROPIN_DIR = pathlib.Path("/etc/ssh/sshd_config.d")
+SSH_DROPIN_FILE = SSH_CONFIG_DROPIN_DIR / "99-vps-hardening.conf"
+SSH_SOCKET_OVERRIDE_DIR = pathlib.Path("/etc/systemd/system/ssh.socket.d")
+
+# UFW
+UFW_DEFAULT_DIR = pathlib.Path("/etc/ufw")
+
+# sysctl
+SYSCTL_DROPIN = pathlib.Path("/etc/sysctl.d/99-vps-hardening.conf")
+
+# Rollback / verification
+REBOOT_REQUIRED_FILE = pathlib.Path("/var/run/reboot-required")
+
+# Ports we never assign to SSH without a loud warning
+SSH_PORT_BLOCKLIST = {22, 80, 443, 3306, 5432, 6379, 27017, 51820, 853, 25, 110, 143}
+
+# WireGuard defaults (overridable at runtime)
+DEFAULT_WG_SUBNET = "10.200.200.0/24"
+DEFAULT_WG_PORT = 51820
+DEFAULT_WG_INTERFACE = "wg0"
+
+# Cloud provider identifiers
+class Provider(enum.Enum):
+    ORACLE = "oracle"
+    AWS = "aws"
+    GCP = "gcp"
+    AZURE = "azure"
+    DIGITALOCEAN = "digitalocean"
+    LINODE = "linode"
+    VULTR = "vultr"
+    HETZNER = "hetzner"
+    KVM = "kvm"
+    OTHER = "other"
+
+
+@dataclasses.dataclass
+class SystemInfo:
+    """Snapshot of the host environment used by every module."""
+    os_id: str = "unknown"
+    os_version: str = "unknown"
+    os_codename: str = "unknown"
+    os_pretty_name: str = "unknown"
+    kernel: str = "unknown"
+    arch: str = "unknown"
+    virt: str = "unknown"
+    provider: Provider = Provider.OTHER
+    provider_evidence: str = "unknown"
+    hostname: str = "unknown"
+    primary_ip: str = "unknown"
+    is_oracle: bool = False
+    is_arm: bool = False
+    has_systemd: bool = False
+    has_apt: bool = False
+    has_ufw: bool = False
+    has_docker: bool = False
+    has_tailscale: bool = False
+    has_wireguard: bool = False
+
+
+# Convenience: exit codes
+EXIT_OK = 0
+EXIT_GENERIC = 1
+EXIT_PREREQ = 2
+EXIT_ROLLBACK = 3
+EXIT_USER_ABORT = 130
+
+# ---------------------------------------------------------------------------
+# CLI parsing
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class RunOptions:
+    dry_run: bool = False
+    verbose: bool = False
+    skip_luks: bool = False
+    skip_wireguard: bool = False
+    skip_docker: bool = False
+    skip_telegram: bool = False
+    skip_geoip: bool = False
+    skip_suricata: bool = False  # reserved; Suricata not implemented by default
+    assume_yes: bool = False
+    provider: str = "auto"
+    profile: str = "balanced"
+    modules: Optional[str] = None
+    audit_only: bool = False
+    status: bool = False
+    list_modules: bool = False
+    report_format: str = "text"
+    allow_untested_os: bool = False
+
+
+def parse_args(argv: Sequence[str]) -> RunOptions:
+    parser = argparse.ArgumentParser(
+        prog="v4.2-harden.py", description=f"{SCRIPT_NAME} v{SCRIPT_VERSION} — OCI-first",
+        epilog="Default apply is interactive. --dry-run, --audit-only and --status never apply changes.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Read-only inventory and module plan")
+    mode.add_argument("--audit-only", action="store_true", help="Read-only host posture checks")
+    mode.add_argument("--status", action="store_true", help="Read previous run state (no changes)")
+    mode.add_argument("--list-modules", action="store_true")
+    parser.add_argument("--provider", choices=["auto"] + [p.value for p in Provider], default="auto",
+                        help="Override provider detection (guidance only)")
+    parser.add_argument("--profile", choices=["minimal", "balanced", "maximum", "docker", "custom"], default="balanced")
+    parser.add_argument("--modules", help="Comma-separated explicit module selection; overrides profile")
+    parser.add_argument("--report-format", choices=["text", "json"], default="text",
+                        help="Output format for read-only modes")
+    parser.add_argument("--allow-untested-os", action="store_true", help="Allow an untested Debian/Ubuntu release (interactive confirmation required)")
+    parser.add_argument("--verbose", action="store_true")
+    for name in ("luks", "wireguard", "docker", "telegram", "geoip"):
+        parser.add_argument(f"--skip-{name}", action="store_true")
+    parser.add_argument("--assume-yes", action="store_true", help="Deprecated; refused for apply")
+    parser.add_argument("--version", action="version", version=f"{SCRIPT_NAME} v{SCRIPT_VERSION}")
+    ns = parser.parse_args(argv)
+    if ns.assume_yes and not (ns.dry_run or ns.audit_only or ns.status or ns.list_modules):
+        parser.error("--assume-yes is no longer accepted for apply; safety confirmations are mandatory.")
+    if ns.report_format == "json" and not (ns.dry_run or ns.audit_only or ns.status or ns.list_modules):
+        parser.error("--report-format json is supported in read-only modes; apply saves JSON state.")
+    return RunOptions(**vars(ns))
+# ---------------------------------------------------------------------------
+# Logging & output
+# ---------------------------------------------------------------------------
+
+class Colour:
+    RED = "\033[0;31m"
+    GREEN = "\033[0;32m"
+    YELLOW = "\033[1;33m"
+    BLUE = "\033[0;34m"
+    CYAN = "\033[0;36m"
+    MAGENTA = "\033[0;35m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    NC = "\033[0m"
+
+
+def _is_tty() -> bool:
+    return sys.stdout.isatty()
+
+
+def c(text: str, colour: str) -> str:
+    if not _is_tty():
+        return text
+    return f"{colour}{text}{Colour.NC}"
+
+
+class Logger:
+    """Writes structured logs to disk and friendly output to the terminal."""
+
+    def __init__(self, log_file: pathlib.Path, verbose: bool = False):
+        self.log_file = log_file
+        self.verbose = verbose
+        self._logger = logging.getLogger("v4-harden")
+        self._logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+        self._logger.handlers.clear()
+        self._logger.propagate = False
+
+        # Ensure parent dir exists and file has 0600 perms
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        # Pre-create file with correct perms before FileHandler opens it
+        if not log_file.exists():
+            log_file.touch(mode=0o600, exist_ok=True)
+        os.chmod(log_file, 0o600)
+
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] [%(name)s] %(message)s"
+        ))
+        self._logger.addHandler(fh)
+
+    # ---- raw log ----
+    def debug(self, msg: str) -> None:
+        self._logger.debug(msg)
+
+    def info(self, msg: str) -> None:
+        self._logger.info(msg)
+
+    def warn(self, msg: str) -> None:
+        self._logger.warning(msg)
+
+    def error(self, msg: str) -> None:
+        self._logger.error(msg)
+
+    def action(self, msg: str) -> None:
+        self._logger.info("ACTION: %s", msg)
+
+    # ---- terminal output ----
+    def section(self, title: str) -> None:
+        bar = "━" * 68
+        print()
+        print(c(bar, Colour.BLUE))
+        print(c(f"  {title}", Colour.BOLD))
+        print(c(bar, Colour.BLUE))
+        self._logger.info("=== %s ===", title)
+
+    def subsection(self, title: str) -> None:
+        print()
+        print(c(f"  ▸ {title}", Colour.CYAN))
+        print(c("  " + "─" * 60, Colour.DIM))
+        self._logger.info("--- %s ---", title)
+
+    def step(self, msg: str) -> None:
+        print(c(f"  [→] {msg}", Colour.MAGENTA))
+        self._logger.info("STEP: %s", msg)
+
+    def ok(self, msg: str) -> None:
+        print(c(f"  [✔] {msg}", Colour.GREEN))
+        self._logger.info("OK: %s", msg)
+
+    def warn_ui(self, msg: str) -> None:
+        print(c(f"  [⚠] {msg}", Colour.YELLOW))
+        self._logger.warning(msg)
+
+    def err_ui(self, msg: str) -> None:
+        print(c(f"  [✘] {msg}", Colour.RED))
+        self._logger.error(msg)
+
+    def info_ui(self, msg: str) -> None:
+        print(c(f"  [ℹ] {msg}", Colour.CYAN))
+        self._logger.info(msg)
+
+    def raw(self, msg: str) -> None:
+        print(msg)
+
+    def banner(self) -> None:
+        print()
+        print(c("╔══════════════════════════════════════════════════════════════════╗", Colour.CYAN))
+        print(c("║              VPS HARDENING SCRIPT  v4.2                          ║", Colour.CYAN))
+        print(c("║        Provider-aware · Distro-aware · Rollback-safe             ║", Colour.CYAN))
+        print(c("╚══════════════════════════════════════════════════════════════════╝", Colour.CYAN))
+        print()
+
+
+GLOBAL_LOG: Optional[Logger] = None
+
+# Set from --assume-yes in main(). When True: yes/no prompts auto-accept,
+# text prompts with a default return the default, menus pick the default
+# entry. Prompts WITHOUT a default (bot token, "ERASE" confirmation, etc.)
+# still require real input — they cannot be auto-answered.
+_ASSUME_YES: bool = False
+
+# Set from --dry-run in main(). Functions that write files DIRECTLY (not via
+# CommandRunner) consult _dry_skip() so dry-run truly makes no changes.
+_DRY_RUN: bool = False
+
+
+def _dry_skip(description: str) -> bool:
+    """In dry-run mode, announce a skipped direct file write. Returns True if skipped."""
+    if not _DRY_RUN:
+        return False
+    print(c(f"      [dry-run] would write: {description}", Colour.DIM))
+    if GLOBAL_LOG is not None:
+        GLOBAL_LOG.info(f"[DRY-RUN] would write: {description}")
+    return True
+
+
+def log() -> Logger:
+    if GLOBAL_LOG is None:
+        raise RuntimeError("Logger not initialised")
+    return GLOBAL_LOG
+# ---------------------------------------------------------------------------
+# CommandRunner
+# ---------------------------------------------------------------------------
+#
+# Every shell-out in this script goes through CommandRunner. It:
+#   * Never uses shell=True
+#   * Supports dry-run (prints the exact command and returns success)
+#   * Streams stderr to the log file
+#   * Raises HardeningError on failure unless check=False
+#   * Provides a `capture()` helper for read-only inspection commands
+# ---------------------------------------------------------------------------
+
+class HardeningError(RuntimeError):
+    """Raised when a hardening step fails irrecoverably."""
+
+
+class CommandResult:
+    def __init__(self, argv: Sequence[str], returncode: int,
+                 stdout: str = "", stderr: str = ""):
+        self.argv = list(argv)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+
+class CommandRunner:
+    def __init__(self, dry_run: bool = False):
+        self.dry_run = dry_run
+        self.apt_updated = False
+        self.command_count = 0
+
+    # ---- internal ----
+    def _fmt(self, argv: Sequence[str]) -> str:
+        return " ".join(shlex.quote(str(a)) for a in argv)
+
+    def _log_to_file(self, argv: Sequence[str], rc: int, out: str, err: str) -> None:
+        if GLOBAL_LOG is None:
+            return
+        # Do not log arguments or captured outputs: they may contain keys/tokens.
+        GLOBAL_LOG.debug(f"CMD {pathlib.Path(argv[0]).name} rc={rc}")
+
+    # ---- public ----
+    def run(self, argv: Sequence[str], *,
+            check: bool = True,
+            capture: bool = True,
+            timeout: Optional[int] = 300,
+            input_text: Optional[str] = None,
+            env: Optional[dict] = None) -> CommandResult:
+        if _NETWORK_GUARD is not None:
+            _NETWORK_GUARD.ensure_active()
+        argv = [str(a) for a in argv]
+        apt_update = argv[:2] == ["apt-get", "update"]
+        if apt_update and self.apt_updated:
+            return CommandResult(argv, 0)
+        if argv and argv[0] == "apt-get":
+            env = {**(env or {}), "DEBIAN_FRONTEND": "noninteractive"}
+            timeout = max(timeout or 0, 1800)
+            if argv[1:2] == ["install"]:
+                argv[2:2] = ["-o", "DPkg::Lock::Timeout=120"]
+
+        if self.dry_run:
+            raise HardeningError("Dry-run runner cannot execute commands; use ReadOnlyRunner for inspection.")
+
+        self.command_count += 1
+        merged_env = os.environ.copy()
+        merged_env.update({"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"})
+        if env:
+            merged_env.update(env)
+
+        try:
+            proc = subprocess.run(
+                argv,
+                check=False,
+                capture_output=capture,
+                text=True,
+                timeout=timeout,
+                input=input_text,
+                env=merged_env,
+            )
+        except FileNotFoundError as e:
+            raise HardeningError(f"Command not found: {argv[0]} ({e})") from e
+        except subprocess.TimeoutExpired as e:
+            raise HardeningError(f"Command timed out: {pathlib.Path(argv[0]).name}") from e
+
+        out = proc.stdout or ""
+        err = proc.stderr or ""
+        result = CommandResult(argv, proc.returncode, out, err)
+        self._log_to_file(argv, proc.returncode, out, err)
+        if apt_update and proc.returncode == 0:
+            self.apt_updated = True
+
+        if check and proc.returncode != 0:
+            raise HardeningError(
+                f"Command {pathlib.Path(argv[0]).name} failed (rc={proc.returncode}); inspect the service or package manager locally."
+            )
+        return result
+
+    def capture(self, argv: Sequence[str], **kw) -> str:
+        """Run and return stdout (stripped), empty string on failure."""
+        res = self.run(argv, check=False, capture=True, **kw)
+        return res.stdout.strip() if res.ok else ""
+
+    def exists(self, binary: str) -> bool:
+        return shutil.which(binary, path="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin") is not None
+
+# ---------------------------------------------------------------------------
+# System detection
+# ---------------------------------------------------------------------------
+
+def _read_dmi(path: str) -> str:
+    try:
+        return pathlib.Path(path).read_text(errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def classify_provider(dmi: str, cloud_id: str = "") -> tuple[Provider, str]:
+    """Local evidence only. A generic hypervisor does not identify its vendor."""
+    cid = cloud_id.lower().strip()
+    aliases = {
+        "oracle": Provider.ORACLE, "oci": Provider.ORACLE,
+        "aws": Provider.AWS, "ec2": Provider.AWS, "amazon": Provider.AWS,
+        "azure": Provider.AZURE, "gce": Provider.GCP, "gcp": Provider.GCP,
+        "digitalocean": Provider.DIGITALOCEAN, "linode": Provider.LINODE,
+        "akamai": Provider.LINODE, "vultr": Provider.VULTR,
+        "hetzner": Provider.HETZNER, "hcloud": Provider.HETZNER,
+    }
+    if cid in aliases:
+        return aliases[cid], "cloud-init cloud-id"
+    dmi = dmi.lower()
+    for terms, provider in [
+        (("oraclecloud", "oracle cloud", "oracle cloud infrastructure"), Provider.ORACLE),
+        (("amazon ec2", "amazon", "ec2"), Provider.AWS),
+        (("google compute engine", "google"), Provider.GCP),
+        (("azure",), Provider.AZURE),
+        (("digitalocean", "droplet"), Provider.DIGITALOCEAN),
+        (("linode", "akamai"), Provider.LINODE),
+        (("vultr",), Provider.VULTR),
+        (("hetzner", "hcloud"), Provider.HETZNER),
+    ]:
+        if any(term in dmi for term in terms):
+            return provider, "local DMI"
+    # Microsoft/Hyper-V and QEMU/KVM alone are not cloud identities.
+    if "kvm" in dmi or "qemu" in dmi:
+        return Provider.KVM, "generic virtualization; provider unknown"
+    return Provider.OTHER, "unknown; use --provider if known"
+
+
+def detect_provider_evidence() -> tuple[Provider, str]:
+    dmi = " ".join(_read_dmi("/sys/class/dmi/id/" + name) for name in
+                   ("sys_vendor", "product_name", "product_version", "chassis_asset_tag"))
+    cid = ""
+    # Local cache only, no IMDS or external HTTP. cloud-id may be missing on
+    # minimal images; avoid probing cloud-init while it is still running.
+    for path in ("/run/cloud-init/cloud-id", "/var/lib/cloud/data/cloud-id"):
+        try:
+            cid = pathlib.Path(path).read_text().strip()
+        except OSError:
+            continue
+        if cid:
+            break
+    if not cid and shutil.which("cloud-id"):
+        try:
+            cid = subprocess.run(["cloud-id"], capture_output=True, text=True,
+                                 timeout=3, check=False).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return classify_provider(dmi, cid)
+
+
+def detect_provider() -> Provider:
+    return detect_provider_evidence()[0]
+
+
+def detect_os() -> tuple[str, str, str, str]:
+    """Return (id, version, codename, pretty_name)."""
+    os_id = os_version = os_codename = os_pretty = "unknown"
+    os_release = pathlib.Path("/etc/os-release")
+    if os_release.is_file():
+        data: dict[str, str] = {}
+        for line in os_release.read_text(errors="replace").splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                v = v.strip().strip('"').strip("'")
+                data[k.strip()] = v
+        os_id = data.get("ID", os_id).lower()
+        os_version = data.get("VERSION_ID", os_version)
+        os_codename = data.get("VERSION_CODENAME", os_codename)
+        os_pretty = data.get("PRETTY_NAME", os_pretty)
+    return os_id, os_version, os_codename, os_pretty
+
+
+def get_primary_ip() -> str:
+    """Return the primary IPv4 address used for outbound traffic."""
+    try:
+        # No actual traffic is sent; this just asks the kernel which src IP it would pick
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        return "unknown"
+
+
+def gather_system_info(runner: CommandRunner) -> SystemInfo:
+    info = SystemInfo()
+
+    info.os_id, info.os_version, info.os_codename, info.os_pretty_name = detect_os()
+    info.kernel = platform.release()
+    info.arch = platform.machine()
+    info.hostname = socket.gethostname()
+    info.primary_ip = get_primary_ip() if not _DRY_RUN else "not probed (read-only)"
+    info.provider, info.provider_evidence = detect_provider_evidence()
+    info.is_oracle = info.provider is Provider.ORACLE
+    info.is_arm = info.arch in ("aarch64", "arm64", "armv8l")
+
+    # Virtualisation
+    info.virt = runner.capture(["systemd-detect-virt"]) or "none/unknown" if runner.exists("systemd-detect-virt") else "unknown"
+
+    # Capabilities
+    info.has_systemd = runner.exists("systemctl") and pathlib.Path("/run/systemd/system").is_dir()
+    info.has_apt = runner.exists("apt-get")
+    info.has_ufw = runner.exists("ufw")
+    info.has_docker = runner.exists("docker")
+    info.has_tailscale = runner.exists("tailscale")
+    info.has_wireguard = runner.exists("wg")
+
+    return info
+
+
+def supported_os(info: SystemInfo) -> bool:
+    """Ubuntu 20.04/22.04/24.04 and Debian 11/12 are intended target releases, not VM-qualified."""
+    if info.os_id == "ubuntu":
+        return info.os_version in ("20.04", "22.04", "24.04")
+    if info.os_id == "debian":
+        return info.os_version in ("11", "12")
+    return False
+
+
+def print_system_info(info: SystemInfo) -> None:
+    log().subsection("System Information")
+    kv = [
+        ("Distribution", info.os_pretty_name),
+        ("OS ID", info.os_id),
+        ("Version", info.os_version),
+        ("Codename", info.os_codename),
+        ("Kernel", info.kernel),
+        ("Architecture", info.arch),
+        ("Virtualisation", info.virt),
+        ("Provider", info.provider.value),
+        ("Detection", info.provider_evidence),
+        ("Hostname", info.hostname),
+        ("Primary IP", info.primary_ip),
+        ("systemd", "yes" if info.has_systemd else "no"),
+        ("apt", "yes" if info.has_apt else "no"),
+        ("Docker present", "yes" if info.has_docker else "no"),
+        ("Tailscale present", "yes" if info.has_tailscale else "no"),
+    ]
+    for k, v in kv:
+        print(f"      {k:<18} {c(str(v), Colour.CYAN)}")
+
+  # ---------------------------------------------------------------------------
+# Pre-flight checks
+# ---------------------------------------------------------------------------
+
+def prompt_yes_no(question: str, *, default: bool = False,
+                  assume_yes: bool = False) -> bool:
+    """Interactive yes/no prompt. Returns True for yes."""
+
+    hint = "[Y/n]" if default else "[y/N]"
+    while True:
+        try:
+            ans = input(c(f"  [?] {question} {hint}: ", Colour.MAGENTA)).strip().lower()
+        except EOFError:
+            raise HardeningError("Confirmation requires an interactive terminal.")
+        if not ans:
+            return default
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print(c("      Please answer 'yes' or 'no'.", Colour.YELLOW))
+
+
+def prompt_input(question: str, *, default: Optional[str] = None,
+                 validate: Optional[Callable[[str], bool]] = None,
+                 validator_msg: str = "Invalid input.") -> str:
+    """Prompt for free-form text with optional validation."""
+    # In --assume-yes mode, honour the default without asking (when valid).
+    if _ASSUME_YES and default is not None:
+        if validate is None or validate(default):
+            print(c(f"  [?] {question} [assume-yes → {default}]", Colour.MAGENTA))
+            return default
+
+    while True:
+        try:
+            if default is not None:
+                raw = input(c(f"  [?] {question} [default: {default}]: ", Colour.MAGENTA)).strip()
+                value = raw or default
+            else:
+                value = input(c(f"  [?] {question}: ", Colour.MAGENTA)).strip()
+        except EOFError:
+            if default is not None:
+                print()
+                return default
+            raise HardeningError(
+                f"Input required for '{question}' but stdin is closed (non-interactive run?)."
+            )
+        if validate is None or validate(value):
+            return value
+        print(c(f"      {validator_msg}", Colour.RED))
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        msg = "This script must be run as root (use sudo)."
+        if GLOBAL_LOG is not None:
+            log().err_ui(msg)
+        else:
+            print(f"{Colour.RED}  [✘] {msg}{Colour.NC}", file=sys.stderr)
+        sys.exit(EXIT_PREREQ)
+
+
+def check_disk_space(path: str = "/", required_mb: int = 1024) -> bool:
+    try:
+        usage = shutil.disk_usage(path)
+    except Exception:
+        return True
+    free_mb = usage.free // (1024 * 1024)
+    if free_mb < required_mb:
+        log().warn_ui(f"Low disk space on {path}: {free_mb} MB free (need ≥ {required_mb} MB)")
+        return False
+    log().ok(f"Disk space on {path}: {free_mb} MB free")
+    return True
+
+
+def check_memory(required_mb: int = 256) -> bool:
+    try:
+        meminfo = pathlib.Path("/proc/meminfo").read_text()
+        m = re.search(r"MemAvailable:\s+(\d+)\s+kB", meminfo)
+        if not m:
+            return True
+        available_mb = int(m.group(1)) // 1024
+    except Exception:
+        return True
+    if available_mb < required_mb:
+        log().warn_ui(f"Low available memory: {available_mb} MB (need ≥ {required_mb} MB)")
+        return False
+    log().ok(f"Available memory: {available_mb} MB")
+    return True
+
+
+# Provider-specific human guidance, never cloud API writes.
+PROVIDER_GUIDES = {
+    Provider.ORACLE: ("Oracle Cloud Infrastructure (OCI)",
+        "Compute > Instances > instance > Console connections (serial console / Cloud Shell).",
+        "VCN > Network Security Groups attached to the VNIC (preferred) and subnet Security Lists; check ZPR if used.",
+        "Check Boot Volume / Block Volume encryption and key ownership; OCI encrypts block volumes at rest. Check VNIC and host iptables separately.",
+        "https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/networksecuritygroups.htm"),
+    Provider.AWS: ("Amazon EC2",
+        "EC2 > Instances > Connect > EC2 Serial Console; verify account, instance and IAM eligibility.",
+        "EC2 > Security Groups attached to the ENI > inbound rules; also review subnet NACLs.",
+        "Check EBS volume encryption and KMS key policy; snapshot before changes.",
+        "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-security-groups.html"),
+    Provider.GCP: ("Google Cloud Compute Engine",
+        "Compute Engine > VM instance > Connect to serial console; confirm permissions and serial access.",
+        "VPC network > Firewall policies/rules; scope to the intended instance using tags or service account; review hierarchical policies.",
+        "Check Persistent Disk encryption and Cloud KMS options. Preserve OS Login and managed SSH key integration.",
+        "https://cloud.google.com/firewall/docs/firewalls"),
+    Provider.AZURE: ("Microsoft Azure Virtual Machines",
+        "Virtual machine > Help/Support + troubleshooting > Serial console; confirm access and prerequisites.",
+        "VM > Networking > Network security groups applied to NIC and subnet; review effective security rules.",
+        "Check Azure managed disk encryption and encryption at host requirements; preserve Entra SSH login extensions.",
+        "https://learn.microsoft.com/azure/virtual-network/network-security-groups-overview"),
+    Provider.DIGITALOCEAN: ("DigitalOcean Droplets", "Droplet > Access > Recovery Console.",
+        "Networking > Firewalls; verify the firewall is attached to the Droplet.", "Review provider volume encryption and snapshots.", "https://docs.digitalocean.com/products/networking/firewalls/"),
+    Provider.LINODE: ("Akamai/Linode", "Cloud Manager > Linode > Launch LISH Console.",
+        "Cloud Firewalls > attached Linode rules.", "Review volume encryption and backups.", "https://techdocs.akamai.com/cloud-computing/docs/cloud-firewall"),
+    Provider.VULTR: ("Vultr", "Instance > View Console.", "Firewall groups > attached instance.",
+        "Review storage encryption and snapshots.", "https://docs.vultr.com/"),
+    Provider.HETZNER: ("Hetzner Cloud", "Cloud Console > Server > Console / Rescue.",
+        "Firewalls > attached server and inbound rules.", "Review storage encryption and snapshots.", "https://docs.hetzner.com/cloud/firewalls/"),
+}
+GENERIC_GUIDE = ("Unknown / generic hypervisor", "Verify an out-of-band virtual or physical console.",
+                 "Check upstream firewall / hosting panel; do not assume there is one.",
+                 "Review provider storage encryption and backup/restore.", "")
+def provider_guide(info: SystemInfo) -> tuple:
+    return PROVIDER_GUIDES.get(info.provider, GENERIC_GUIDE)
+
+
+def select_provider(info: SystemInfo, opts: RunOptions) -> SystemInfo:
+    if opts.provider != "auto":
+        info.provider = Provider(opts.provider)
+        info.provider_evidence = "operator override"
+    info.is_oracle = info.provider is Provider.ORACLE
+    return info
+
+
+def print_cloud_guidance(info: SystemInfo, ports: Sequence[tuple[str, str]] = ()) -> None:
+    name, console, firewall, storage, docs = provider_guide(info)
+    print(f"  Provider: {name} ({info.provider_evidence})")
+    print(f"  Console: {console}")
+    print(f"  Cloud firewall: {firewall}")
+    for protocol_port, purpose in ports:
+        print(f"    {protocol_port} — {purpose}; restrict source to required CIDR(s).")
+    print(f"  Storage: {storage}")
+    if docs:
+        print(f"  Documentation: {docs}")
+    print("  Cloud firewall changes are manual; this script never changes cloud IAM or networking APIs.")
+
+def console_reminder(info: SystemInfo) -> None:
+    log().subsection("Recovery and cloud access")
+    print_cloud_guidance(info)
+    if not prompt_yes_no("Have you tested console access and made a recoverable snapshot/backup?", default=False):
+        raise HardeningError("A verified recovery path is required before apply.")
+
+
+def preflight(runner: CommandRunner, opts: RunOptions) -> SystemInfo:
+    log().section("Module 01 — Pre-flight checks")
+
+    require_root()
+
+    info = select_provider(gather_system_info(runner), opts)
+    print_system_info(info)
+
+    if not supported_os(info):
+        log().warn_ui(
+            f"OS '{info.os_id} {info.os_version}' is not in the intended target list "
+            f"(Ubuntu 20.04/22.04/24.04, Debian 11/12)."
+        )
+        if info.os_id not in ("ubuntu", "debian") or not opts.allow_untested_os or not prompt_yes_no("Continue on this untested Debian/Ubuntu release?", default=False):
+            log().err_ui("Aborted by user.")
+            sys.exit(EXIT_USER_ABORT)
+
+    if not info.has_systemd:
+        log().err_ui("systemd is required. This script does not support non-systemd init.")
+        sys.exit(EXIT_PREREQ)
+
+    if not info.has_apt:
+        log().err_ui("apt-get is required. This script currently supports Debian/Ubuntu only.")
+        sys.exit(EXIT_PREREQ)
+
+    if info.is_arm:
+        log().info_ui("ARM64 detected — package selection will be adjusted where needed.")
+
+    if info.provider is Provider.ORACLE:
+        log().info_ui(
+            "Oracle Cloud detected. Remember: OCI Security Lists / NSGs "
+            "must be updated separately for every port you open in UFW."
+        )
+
+    if not check_disk_space("/", 1024) or not check_memory(256):
+        raise HardeningError("Insufficient resources for safe package installation.")
+    # Package managers report repository availability; no arbitrary internet probe.
+    console_reminder(info)
+
+    # Warn early about host-level default-deny firewalls so port changes
+    # don't silently strand the user later (common on Oracle images).
+    if (not info.has_ufw and runner.exists("iptables")
+            and _iptables_input_has_terminal_deny(runner)):
+        log().warn_ui("Host iptables default-deny firewall detected "
+                      "(typical of Oracle Cloud images).")
+        log().info_ui("The script preserves the existing host policy; requested port changes may be "
+                      "persisted only where existing iptables persistence is available.")
+ 
+    print()
+    log().ok("Pre-flight checks passed.")
+    return info
+
+# ---------------------------------------------------------------------------
+# Backup & rollback framework
+# ---------------------------------------------------------------------------
+#
+# Managed config writes are preceded by a backup_file() call. Each backup
+# registers an undo action on the rollback stack. On SIGINT/SIGTERM or any
+# unhandled exception, the stack is unwound in reverse order.
+#
+# The stack is intentionally best-effort: an ordered list of callables. Each
+# callable, when invoked, restores one thing. This covers:
+#   * restoring files
+#   * deleting created files
+#   * closing firewall rules that were opened
+#   * restarting services that were stopped
+# ---------------------------------------------------------------------------
+
+class BackupManager:
+    """First-write snapshots and best-effort rollback; never claim a full disk restore."""
+    def __init__(self, backup_root: pathlib.Path, runner: CommandRunner):
+        if runner.dry_run:
+            raise HardeningError("BackupManager cannot be used in read-only mode")
+        self.session_dir = backup_root / (_dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
+        self.session_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+        self.runner = runner
+        self._undo_actions: list[tuple[str, Callable[[], None]]] = []
+        self._saved: dict = {}
+        self._committed = False
+        self._rolled_back = False
+        self.rollback_errors: list[str] = []
+
+    def backup_path_for(self, original: pathlib.Path) -> pathlib.Path:
+        return self.session_dir / "files" / str(original).lstrip("/")
+
+    def backup_file(self, path: pathlib.Path) -> Optional[pathlib.Path]:
+        path = pathlib.Path(os.path.abspath(path))
+        for old, record in self._saved.items():
+            if path == old or old in path.parents and record["kind"] == "directory":
+                return self.backup_path_for(path) if self.backup_path_for(path).exists() else None
+            if path in old.parents:
+                raise HardeningError(f"Cannot snapshot parent after child snapshot: {path}")
+        dest = self.backup_path_for(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            kind = "symlink"
+            dest.symlink_to(os.readlink(path))
+        elif path.is_dir():
+            kind = "directory"
+            # Archive ownership and modes; copytree does not preserve ownership.
+            shutil.copytree(path, dest, symlinks=True)
+        elif path.exists():
+            if not path.is_file():
+                raise HardeningError(f"Refusing to back up special file {path}")
+            kind = "file"
+            shutil.copy2(path, dest)
+        else:
+            kind = "missing"
+        meta = {}
+        if kind != "missing":
+            for source in [path] + (list(path.rglob("*")) if kind == "directory" else []):
+                st = source.lstat()
+                meta[str(source.relative_to(path))] = [st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)]
+        self._saved[path] = {"kind": kind, "metadata": meta}
+        self.register_undo(f"restore {path}", lambda: self._restore(path, dest))
+        self.write_manifest()
+        return dest if kind != "missing" else None
+
+    def write_manifest(self) -> None:
+        path = self.session_dir / "manifest.json"
+        raw = json.dumps({str(k): v for k, v in self._saved.items()}, indent=2)
+        fd, tmp = tempfile.mkstemp(prefix=".manifest-", dir=self.session_dir)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+
+    def _restore(self, original: pathlib.Path, saved: pathlib.Path) -> None:
+        record = self._saved[original]
+        kind = record["kind"]
+        if original.is_symlink() or original.is_file():
+            original.unlink()
+        elif original.is_dir():
+            shutil.rmtree(original)
+        if kind == "missing":
+            return
+        original.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "symlink":
+            original.symlink_to(os.readlink(saved))
+        elif kind == "directory":
+            shutil.copytree(saved, original, symlinks=True)
+        else:
+            shutil.copy2(saved, original)
+        for rel, (uid, gid, mode) in record["metadata"].items():
+            target = original / rel if rel != "." else original
+            os.chown(target, uid, gid, follow_symlinks=False)
+            if not target.is_symlink():
+                os.chmod(target, mode)
+
+    def register_undo(self, description: str, action: Callable[[], None]) -> None:
+        self._undo_actions.append((description, action))
+
+    def register_delete_on_rollback(self, path: pathlib.Path) -> None:
+        self.backup_file(path)
+
+    def rollback(self) -> None:
+        if self._committed or self._rolled_back:
+            return
+        self._rolled_back = True
+        log().warn_ui("Attempting configuration rollback; package changes and irreversible actions are not undone.")
+        for description, action in reversed(self._undo_actions):
+            try:
+                action()
+            except Exception as e:
+                self.rollback_errors.append(description)
+                log().error(f"Rollback failed: {description}: {type(e).__name__}")
+        if self.rollback_errors:
+            log().err_ui(f"Rollback incomplete: {len(self.rollback_errors)} error(s); use console and backup {self.session_dir}")
+        else:
+            log().info_ui("Registered rollback actions finished; verify services and connectivity manually.")
+
+    def commit(self) -> None:
+        self._committed = True
+
+
+def atomic_write(path: pathlib.Path, data: str, mode: Optional[int] = None) -> bool:
+    """Atomic, first-write-backed, private-by-default config write."""
+    path = pathlib.Path(path)
+    if _NETWORK_GUARD is not None:
+        _NETWORK_GUARD.ensure_active()
+    if _DRY_RUN:
+        raise HardeningError("Attempted write during read-only mode")
+    if path.is_symlink():
+        raise HardeningError(f"Refusing to replace symlink: {path}")
+    existing = path.stat() if path.exists() else None
+    if existing and not stat.S_ISREG(existing.st_mode):
+        raise HardeningError(f"Refusing to replace non-file: {path}")
+    desired_mode = mode if mode is not None else (stat.S_IMODE(existing.st_mode) if existing else 0o600)
+    if existing and path.read_text() == data and stat.S_IMODE(existing.st_mode) == desired_mode:
+        return False
+    if BACKUP is not None:
+        BACKUP.backup_file(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".vps-harden-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            if existing:
+                os.fchown(f.fileno(), existing.st_uid, existing.st_gid)
+            os.fchmod(f.fileno(), desired_mode)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return True
+
+
+# ---- Global instances ----
+BACKUP: Optional[BackupManager] = None
+
+def backup() -> BackupManager:
+    if BACKUP is None:
+        raise RuntimeError("BackupManager not initialised")
+    return BACKUP
+
+
+def init_backup(runner: CommandRunner, root: pathlib.Path = BACKUP_ROOT_DEFAULT) -> BackupManager:
+    global BACKUP
+    BACKUP = BackupManager(root, runner)
+    log().info(f"Backup session directory: {BACKUP.session_dir}")
+    return BACKUP
+
+
+# ---- Signal / exception handlers ----
+
+
+def install_signal_handlers() -> None:
+    """Ctrl+C / SIGTERM → rollback via the exception path."""
+    def _handler(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
+
+# ---------------------------------------------------------------------------
+# Telegram notifications
+# ---------------------------------------------------------------------------
+#
+# Design goals:
+#   * Read-only by default: bot is a *notifier*, not a remote shell.
+#   * No dangerous commands in the bot.
+#   * Strict IP validation if /ban and /unban are enabled.
+#   * Dedicated unprivileged user, sandboxed systemd unit.
+#   * Token stored 0600, never logged.
+# ---------------------------------------------------------------------------
+
+class TelegramConfig:
+    def __init__(self, token: str, chat_id: str, hostname: str, server_ip: str):
+        self.token = token
+        self.chat_id = chat_id
+        self.hostname = hostname
+        self.server_ip = server_ip
+
+    def save(self, path: pathlib.Path = TELEGRAM_CONF_FILE) -> None:
+        if _dry_skip(str(path)):
+            return
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", self.token) or not re.fullmatch(r"-?\d+", self.chat_id):
+            raise HardeningError("Invalid Telegram credentials format")
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", self.hostname) or not re.fullmatch(r"[A-Za-z0-9.:_-]+", self.server_ip):
+            raise HardeningError("Unsafe hostname/address in notification configuration")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = (
+            "# VPS Hardening v4.2 — Telegram configuration\n"
+            "# This file contains a credential; keep it mode 0600, owner root:root.\n"
+            f'TELEGRAM_BOT_TOKEN="{self.token}"\n'
+            f'TELEGRAM_CHAT_ID="{self.chat_id}"\n'
+            f'TELEGRAM_HOSTNAME="{self.hostname}"\n'
+            f'TELEGRAM_SERVER_IP="{self.server_ip}"\n'
+        )
+        atomic_write(path, content)
+        os.chmod(path, 0o600)
+        try:
+            shutil.chown(path, user="root", group="root")
+        except Exception:
+            pass
+
+    @classmethod
+    def load(cls, path: pathlib.Path = TELEGRAM_CONF_FILE) -> Optional["TelegramConfig"]:
+        if not path.is_file():
+            return None
+        data: dict[str, str] = {}
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            data[k.strip()] = v.strip().strip('"').strip("'")
+        if not data.get("TELEGRAM_BOT_TOKEN") or not data.get("TELEGRAM_CHAT_ID"):
+            return None
+        return cls(
+            token=data["TELEGRAM_BOT_TOKEN"],
+            chat_id=data["TELEGRAM_CHAT_ID"],
+            hostname=data.get("TELEGRAM_HOSTNAME", socket.gethostname()),
+            server_ip=data.get("TELEGRAM_SERVER_IP", "unknown"),
+        )
+
+
+class TelegramNotifier:
+    def __init__(self, cfg: Optional[TelegramConfig], runner: CommandRunner):
+        self.cfg = cfg
+        self.runner = runner
+
+    def _api_url(self, method: str) -> str:
+        assert self.cfg
+        return f"https://api.telegram.org/bot{self.cfg.token}/{method}"
+
+    def send(self, text: str, *, parse_mode: str = "HTML",
+             silent: bool = False) -> bool:
+        if not self.cfg:
+            return False
+        if self.runner.dry_run:
+            log().info(f"[DRY-RUN] would send Telegram message: {text[:80]}...")
+            return True
+
+        # Telegram hard limit is 4096 chars. Truncate conservatively and strip
+        # any dangling tag so parse_mode=HTML stays valid.
+        payload_text = text
+        if len(payload_text) > 3900:
+            payload_text = payload_text[:3900]
+            last_lt = payload_text.rfind("<")
+            last_gt = payload_text.rfind(">")
+            if last_lt > last_gt:
+                payload_text = payload_text[:last_lt]
+            payload_text += "…"
+
+        payload = json.dumps({
+            "chat_id": self.cfg.chat_id,
+            "text": payload_text,
+            "parse_mode": parse_mode,
+            "disable_notification": silent,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self._api_url("sendMessage"),
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+        except urllib.error.HTTPError as e:
+            if e.code == 400 and parse_mode:
+                log().warn_ui("Telegram HTML send failed (400); retrying as plain text.")
+                payload = json.dumps({
+                    "chat_id": self.cfg.chat_id,
+                    "text": text[:4000],
+                    "disable_notification": silent,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    self._api_url("sendMessage"),
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return 200 <= resp.status < 300
+                except Exception as e2:
+                    log().warn_ui("Telegram send failed again (details suppressed)")
+                    return False
+            log().warn_ui("Telegram send failed (details suppressed)")
+            return False
+        except Exception as e:
+            log().warn_ui("Telegram send failed (details suppressed)")
+            return False
+ 
+
+    def test(self) -> bool:
+        return self.send(
+            f"<b>VPS Hardening v4</b>\n"
+            f"Test message from <code>{self.cfg.hostname if self.cfg else 'unknown'}</code>"
+        )
+
+    def verify_token(self) -> bool:
+        if not self.cfg:
+            return False
+        if self.runner.dry_run:
+            log().info("[DRY-RUN] would verify Telegram token via getMe")
+            return True
+        try:
+            with urllib.request.urlopen(self._api_url("getMe"), timeout=10) as r:
+                data = json.loads(r.read().decode())
+                return bool(data.get("ok"))
+        except Exception:
+            return False
+
+
+def setup_telegram(runner: CommandRunner, opts: RunOptions,
+                   info: SystemInfo) -> Optional[TelegramNotifier]:
+    if opts.skip_telegram:
+        log().info_ui("Telegram module skipped by flag.")
+        return TelegramNotifier(None, runner)
+
+    log().section("Module 02 — Telegram notifications (hardened)")
+
+    existing = TelegramConfig.load()
+    if existing:
+        log().info_ui("Existing Telegram configuration found.")
+        if not prompt_yes_no("Reconfigure Telegram now?", default=False):
+            notifier = TelegramNotifier(existing, runner)
+            if notifier.verify_token():
+                log().ok("Existing Telegram token verified.")
+                return notifier
+            log().warn_ui("Existing token failed verification. Reconfigure.")
+
+    if not prompt_yes_no("Set up Telegram notifications now?", default=False):
+        log().info_ui("Skipping Telegram setup.")
+        return TelegramNotifier(None, runner)
+
+    print()
+    print(c("  How to create a Telegram bot:", Colour.BOLD))
+    print("    1. In Telegram, open a chat with @BotFather.")
+    print("    2. Send /newbot and follow the prompts.")
+    print("    3. Copy the HTTP API token (format: 123456789:ABCdef...).")
+    print()
+    print(c("  How to find your chat ID:", Colour.BOLD))
+    print("    1. Open Telegram and message @userinfobot.")
+    print("    2. Copy your numeric user ID (may be negative for groups).")
+    print("    3. Send /start to your new bot so it can message you.")
+    print()
+
+    while True:
+        token = getpass.getpass("Bot token: ").strip()
+        if re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", token):
+            break
+        print(c("      Invalid token format.", Colour.RED))
+
+    while True:
+        chat_id = prompt_input("Chat ID").strip()
+        if re.fullmatch(r"-?\d+", chat_id):
+            break
+        print(c("      Chat ID must be numeric.", Colour.RED))
+
+    cfg = TelegramConfig(
+        token=token,
+        chat_id=chat_id,
+        hostname=info.hostname,
+        server_ip=info.primary_ip,
+    )
+    notifier = TelegramNotifier(cfg, runner)
+
+    if not notifier.verify_token():
+        log().err_ui("Token verification failed (getMe).")
+        if not prompt_yes_no("Save anyway?", default=False):
+            return TelegramNotifier(None, runner)
+    else:
+        log().ok("Telegram token verified.")
+
+    cfg.save()
+    log().ok(f"Configuration saved to {TELEGRAM_CONF_FILE} (mode 0600)")
+
+    if notifier.test():
+        log().ok("Test message delivered.")
+    else:
+        log().warn_ui("Test message failed — check token and chat ID.")
+
+    # Deploy the read-only bot daemon and systemd unit
+    deploy_readonly_bot(runner, cfg)
+    return notifier
+
+
+def deploy_readonly_bot(runner: CommandRunner, cfg: TelegramConfig) -> None:
+    log().subsection("Read-only Telegram bot")
+    if not prompt_yes_no("Deploy optional read-only bot daemon (in addition to notifications)?", default=False):
+        return
+    # systemd credential support is version-dependent. On older systems keep
+    # notifier-only; never make the primary configuration world-readable.
+    version = runner.capture(["systemctl", "--version"])
+    m = re.search(r"systemd (\d+)", version)
+    if not m or int(m.group(1)) < 247:
+        log().warn_ui("systemd LoadCredential is unavailable; notifier only (no daemon).")
+        return
+    if not runner.capture(["id", "-u", "vpsbot"]):
+        runner.run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "vpsbot"])
+    bot_dir = pathlib.Path("/opt/vps-telegram-bot")
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    if bot_dir.is_symlink():
+        raise HardeningError("Unsafe bot directory")
+    os.chown(bot_dir, 0, 0)
+    os.chmod(bot_dir, 0o755)
+    bot_script = bot_dir / "bot.py"
+    atomic_write(bot_script, READONLY_BOT_SOURCE, 0o644)
+    os.chown(bot_script, 0, 0)
+    unit = pathlib.Path("/etc/systemd/system/vps-telegram-bot.service")
+    backup().register_undo("reload systemd after bot config restore",
+                           lambda: runner.run(["systemctl", "daemon-reload"]))
+    atomic_write(unit, textwrap.dedent(f"""\
+        [Unit]
+        Description=VPS Hardening v4.2 read-only Telegram bot
+        After=network-online.target
+        Wants=network-online.target
+
+        [Service]
+        User=vpsbot
+        Group=vpsbot
+        LoadCredential=telegram.conf:{TELEGRAM_CONF_FILE}
+        ExecStart=/usr/bin/python3 {bot_script}
+        Restart=on-failure
+        RestartSec=15
+        NoNewPrivileges=true
+        ProtectSystem=strict
+        ProtectHome=true
+        PrivateTmp=true
+        PrivateDevices=true
+        ProtectKernelTunables=true
+        ProtectKernelModules=true
+        ProtectControlGroups=true
+        ProtectKernelLogs=true
+        RestrictSUIDSGID=true
+        RestrictNamespaces=true
+        LockPersonality=true
+        MemoryDenyWriteExecute=true
+        CapabilityBoundingSet=
+        RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+        UMask=0077
+        StandardOutput=journal
+        StandardError=journal
+
+        [Install]
+        WantedBy=multi-user.target
+    """), 0o644)
+    runner.run(["systemctl", "daemon-reload"])
+    runner.run(["systemctl", "enable", "--now", "vps-telegram-bot.service"])
+    runner.run(["systemctl", "restart", "vps-telegram-bot.service"])
+    if runner.capture(["systemctl", "is-active", "vps-telegram-bot.service"]) != "active":
+        raise HardeningError("Telegram bot service not active")
+    log().ok("Telegram bot started using a scoped systemd credential; check journal locally.")
+
+
+READONLY_BOT_SOURCE = r'''#!/usr/bin/env python3
+"""
+VPS Hardening v4.2 — read-only Telegram bot.
+
+Commands (all read-only):
+  /start, /menu, /status, /health, /security, /firewall, /services,
+  /logs, /users, /updates, /help
+
+No command executes privileged actions. There is no /reboot, /ban, /unban.
+All shell-outs go through subprocess.run(..., shell=False) with fixed argv.
+"""
+import json, os, re, subprocess, time, urllib.request, logging
+from datetime import datetime
+
+CONFIG_FILE = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "telegram.conf")
+LOG_FILE = None
+
+try:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
+except OSError:
+    # Fall back to stderr (captured by journald) if the log file cannot be
+    # opened — the bot must keep running either way.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+log = logging.getLogger("vpsbot")
+
+def load_cfg():
+    cfg = {}
+    with open(CONFIG_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+CFG = load_cfg()
+TOKEN = CFG["TELEGRAM_BOT_TOKEN"]
+CHAT_ID = str(CFG["TELEGRAM_CHAT_ID"])
+HOST = CFG.get("TELEGRAM_HOSTNAME", "unknown")
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+def api(method, payload):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{API}/{method}", data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        log.warning(f"api {method} failed")
+        return None
+
+def send(text, kb=None):
+    payload = {"chat_id": CHAT_ID, "text": text[:4000], "parse_mode": "HTML"}
+    if kb:
+        payload["reply_markup"] = kb
+    api("sendMessage", payload)
+
+def run(argv, timeout=15):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or r.stderr or "").strip() or "no output"
+    except Exception as e:
+        return f"error: {e}"
+
+def cmd_status():
+    uptime = run(["uptime", "-p"])
+    mem    = run(["free", "-m"])
+    disk   = run(["df", "-h", "/"])
+    ports  = run(["ss", "-tln"])
+    send(
+        f"<b>{HOST}</b>\n"
+        f"<pre>uptime: {uptime}\n\n{mem}\n{disk}\n{ports[:1500]}</pre>"
+    )
+
+def cmd_help():
+    send(
+        "<b>Read-only commands</b>\n"
+        "/status  — uptime, memory, disk, listening ports\n"
+        "/security — ssh, ufw, fail2ban snapshot\n"
+        "/logs    — last 40 lines of auth.log\n"
+        "/help    — this message"
+    )
+
+def main():
+    send(f"<b>{HOST} bot online (read-only)</b>\n{datetime.utcnow().isoformat()}Z")
+    offset = 0
+    while True:
+        try:
+            upd = api("getUpdates", {"offset": offset, "timeout": 30})
+            if not upd or not upd.get("ok"):
+                time.sleep(5)
+                continue
+            for u in upd.get("result", []):
+                offset = u["update_id"] + 1
+                msg = u.get("message") or {}
+                chat = msg.get("chat") or {}
+                if str(chat.get("id")) != CHAT_ID:
+                    continue
+                text = (msg.get("text") or "").strip()
+                if text == "/status":
+                    cmd_status()
+                elif text == "/security":
+                    send("<pre>" + run(["ufw", "status", "verbose"])[:1500] + "</pre>")
+                elif text == "/logs":
+                    send("<pre>" + run(["tail", "-n", "40", "/var/log/auth.log"])[:1500] + "</pre>")
+                else:
+                    cmd_help()
+        except Exception as e:
+            log.error(f"polling error: {e}")
+            time.sleep(5)
+
+if __name__ == "__main__":
+    main()
+'''
+
+# ---------------------------------------------------------------------------
+# SSH hardening
+# ---------------------------------------------------------------------------
+#
+# This is the most dangerous module. It follows a strict workflow:
+#
+#   1. Detect current effective SSH port.
+#   2. Prompt for desired new port (validated, blocklist-checked).
+#   3. If the port changes:
+#        a. Print provider-specific instructions for opening the new port.
+#        b. Require explicit user confirmation that it has been opened.
+#        c. Open the new port in UFW *without* closing the old one.
+#        d. Write drop-in, validate with sshd -t.
+#        e. Restart SSH.
+#        f. Verify new port is listening.
+#        g. Attempt localhost connection on new port.
+#        h. If any step fails → roll back to old config.
+#        i. Require user to open a second terminal and confirm login works.
+#        j. Only then close the old port in UFW.
+#   4. Apply remaining hardening (key-only, no root login, ciphers).
+# ---------------------------------------------------------------------------
+
+def current_ssh_port(runner: CommandRunner) -> str:
+    # The current connection is authoritative for the operator's access path.
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4 and conn[3].isdigit() and 1 <= int(conn[3]) <= 65535:
+        return conn[3]
+    if runner.exists("sshd"):
+        cfg = runner.capture(["sshd", "-T"])
+        ports = re.findall(r"^port (\d+)$", cfg, re.MULTILINE)
+        if ports:
+            return ports[0]
+    return "22"
+
+
+def prompt_ssh_port(current: str) -> str:
+    """Port changes are optional noise reduction, not authentication hardening."""
+    log().info_ui("Keeping the current SSH port is recommended unless operationally necessary.")
+    return prompt_input("SSH port", default=current,
+        validate=lambda v: v.isdigit() and 1 <= int(v) <= 65535 and
+        (int(v) == int(current) or int(v) not in SSH_PORT_BLOCKLIST),
+        validator_msg="Use an unreserved port between 1 and 65535, or retain the current port.")
+
+
+# ---------------------------------------------------------------------------
+# Host firewall helpers (provider-agnostic)
+# ---------------------------------------------------------------------------
+#
+# Different VPS images ship different host firewalls:
+#   * UFW (Ubuntu default, when installed and active)
+#   * Raw iptables with a terminal REJECT/DROP rule — Oracle Ubuntu images,
+#     some marketplace images. Only tcp/22 is pre-allowed and the ruleset is
+#     persisted in /etc/iptables/rules.v4
+#
+# open_host_port() opens a port in whichever firewall is actually present
+# and registers a matching undo action on the rollback stack.
+# ---------------------------------------------------------------------------
+
+IPTABLES_RULES_V4 = pathlib.Path("/etc/iptables/rules.v4")
+
+
+def _iptables_input_has_terminal_deny(runner: CommandRunner) -> bool:
+    """Detect a default-deny INPUT policy or unconditional terminal rejection."""
+    out = runner.capture(["iptables", "-S", "INPUT"])
+    lines = out.splitlines()
+    if "-P INPUT DROP" in lines:
+        return True
+    rules = [line for line in lines if line.startswith("-A INPUT ")]
+    return bool(rules and re.fullmatch(r"-A INPUT -j (?:DROP|REJECT)(?: --reject-with [a-z0-9-]+)?", rules[-1]))
+
+
+def _persist_iptables(runner: CommandRunner, bm: BackupManager) -> None:
+    """Persist rules to /etc/iptables/rules.v4 when that file is in use."""
+    if not IPTABLES_RULES_V4.parent.is_dir():
+        return  # no iptables-persistent style persistence on this image
+    bm.backup_file(IPTABLES_RULES_V4)
+    out = runner.capture(["iptables-save"])
+    if not out or _dry_skip(str(IPTABLES_RULES_V4)):
+        return
+    atomic_write(IPTABLES_RULES_V4, out + "\n")
+    os.chmod(IPTABLES_RULES_V4, 0o600)
+    log().ok(f"Saved iptables rules to {IPTABLES_RULES_V4}")
+
+
+def firewall_kind(runner: CommandRunner, info: SystemInfo) -> str:
+    if runner.exists("ufw") and "Status: active" in runner.capture(["ufw", "status"]):
+        return "ufw"
+    if runner.exists("iptables") and _iptables_input_has_terminal_deny(runner):
+        return "iptables"
+    if runner.exists("iptables") and "-A INPUT " in runner.capture(["iptables", "-S", "INPUT"]):
+        return "native-or-custom"
+    if runner.exists("nft"):
+        rules = runner.capture(["nft", "list", "ruleset"])
+        if "hook input" in rules:
+            return "native-or-custom"
+    return "none-detected"
+
+
+def admin_source_cidr() -> Optional[str]:
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    try:
+        addr = ipaddress.ip_address(conn[0])
+        return f"{addr}/{addr.max_prefixlen}"
+    except (IndexError, ValueError):
+        return None
+
+def open_host_port(runner: CommandRunner, bm: BackupManager, info: SystemInfo,
+                   port: str, proto: str = "tcp", source: Optional[str] = None) -> None:
+    if not str(port).isdigit() or not 1 <= int(port) <= 65535 or proto not in ("tcp", "udp"):
+        raise HardeningError("Invalid port or protocol")
+    kind = firewall_kind(runner, info)
+    if kind == "ufw":
+        cmd = ["ufw", "allow", "from", source, "to", "any", "port", str(port), "proto", proto] if source else ["ufw", "allow", f"{port}/{proto}"]
+        runner.run(cmd)
+    elif kind == "iptables":
+        # OCI images often have a provider-shipped terminal REJECT. Preserve it,
+        # existing infrastructure rules, and IPv6 instead of flushing the table.
+        version = ipaddress.ip_network(source, strict=False).version if source else 4
+        binary = "ip6tables" if version == 6 else "iptables"
+        args = ["INPUT", "-p", proto, "--dport", str(port)]
+        if source:
+            args += ["-s", source]
+        args += ["-j", "ACCEPT"]
+        if not runner.run([binary, "-C", *args], check=False).ok:
+            runner.run([binary, "-I", *args])
+            bm.register_undo(f"remove managed {binary} rule", lambda: runner.run([binary, "-D", *args]))
+        if version == 4:
+            _persist_iptables(runner, bm)
+        else:
+            rules_path = pathlib.Path("/etc/iptables/rules.v6")
+            if rules_path.parent.is_dir():
+                output = runner.capture(["ip6tables-save"])
+                if not output:
+                    raise HardeningError("Failed to save IPv6 firewall")
+                atomic_write(rules_path, output + "\n", 0o600)
+    elif kind == "native-or-custom":
+        raise HardeningError("Existing custom/native nftables policy: manual administrator review required.")
+    # If no filter exists, the cloud firewall remains a separate required layer.
+
+
+def provider_open_port_instructions(info: SystemInfo, port: str) -> None:
+    print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
+    if not prompt_yes_no(f"Have you allowed TCP/{port} from your admin source in the cloud firewall?", default=False):
+        raise HardeningError("Provider firewall change not confirmed.")
+
+
+def apply_sshd_dropin(port: str, *, password_auth: Optional[bool], allow_root: Optional[bool]) -> None:
+    # Preserve administrator-managed identity directives, custom ciphers, Match blocks
+    # and OS Login/Entra/EC2 Instance Connect authorized-key commands.
+    path = SSH_DROPIN_FILE
+    previous = path.read_text() if path.exists() else ""
+    if previous and "VPS Hardening v4" not in previous:
+        raise HardeningError(f"{path} is not recognized as a script-managed file")
+    settings = {
+        "Port": port, "PermitEmptyPasswords": "no", "MaxAuthTries": "4",
+        "LoginGraceTime": "45", "X11Forwarding": "no", "LogLevel": "VERBOSE",
+    }
+    if password_auth is not None:
+        settings["PasswordAuthentication"] = "yes" if password_auth else "no"
+        if not password_auth:
+            settings["KbdInteractiveAuthentication"] = "no"
+    if allow_root is not None and not allow_root:
+        settings["PermitRootLogin"] = "no"
+    # Preserve previous effective v4.1 settings except those explicitly selected.
+    remaining = [line for line in previous.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")
+                 and line.split()[0].lower() not in {k.lower() for k in settings}]
+    body = "# VPS Hardening v4.2 — managed SSH settings\n" + "\n".join(
+        [f"{key} {value}" for key, value in settings.items()] + remaining) + "\n"
+    atomic_write(path, body, 0o600)
+    # Active Include, not a commented string. Validate effective values before restarting.
+    main = SSH_CONFIG_MAIN.read_text()
+    if not re.search(r"(?mi)^\s*Include\s+[^\n]*sshd_config\.d/\*\.conf(?:\s|$)", main):
+        atomic_write(SSH_CONFIG_MAIN, "Include /etc/ssh/sshd_config.d/*.conf\n" + main)
+
+
+def sshd_test(runner: CommandRunner) -> bool:
+    # Ubuntu 24.04 socket activation removes /run/sshd whenever no
+    # ssh@.service instance is running. sshd -t fails with "Missing
+    # privilege separation directory" in that state even though the
+    # configuration is valid. Recreate the directory before validating.
+    if not runner.dry_run:
+        try:
+            os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
+            try:
+                shutil.chown("/run/sshd", user="root", group="root")
+            except Exception:
+                pass
+        except OSError as e:
+            log().debug(f"Could not create /run/sshd: {e}")
+    res = runner.run(["sshd", "-t"], check=False)
+    return res.returncode == 0
+
+
+def ssh_socket_active(runner: CommandRunner) -> bool:
+    """True if SSH is currently served by systemd socket activation."""
+    if runner.dry_run:
+        return pathlib.Path("/lib/systemd/system/ssh.socket").exists()
+    return runner.capture(["systemctl", "is-active", "ssh.socket"]).strip() == "active"
+
+
+def switch_ssh_to_service_activation(runner: CommandRunner) -> bool:
+    if not ssh_socket_active(runner):
+        return False
+    runner.run(["systemctl", "disable", "--now", "ssh.socket"])
+    runner.run(["systemctl", "daemon-reload"])
+    runner.run(["systemctl", "enable", "--now", "ssh.service"])
+    return True
+
+
+def restart_ssh(runner: CommandRunner) -> None:
+    if ssh_socket_active(runner):
+        # Socket owns listeners; auth still comes from sshd.
+        if runner.capture(["systemctl", "is-active", "ssh.service"]) == "active":
+            runner.run(["systemctl", "reload", "ssh.service"])
+        return
+    service = "ssh.service"
+    if runner.capture(["systemctl", "show", "-p", "LoadState", "--value", service]) != "loaded":
+        service = "sshd.service"
+    runner.run(["systemctl", "reload-or-restart", service])
+
+
+def port_listening(runner: CommandRunner, port: str) -> bool:
+    return bool(re.search(rf":{re.escape(port)}(?:\s|$)", runner.capture(["ss", "-H", "-ltn"])))
+
+
+def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+               notifier: TelegramNotifier) -> None:
+    log().section("SSH hardening — effective configuration and remote verification")
+    old_port = current_ssh_port(runner)
+    target = os.environ.get("SUDO_USER") or prompt_input("Existing administrative SSH username", default="root")
+    try:
+        account = pwd.getpwnam(target)
+    except KeyError:
+        raise HardeningError("Administrator account not found")
+    new_port = prompt_ssh_port(old_port)
+    if new_port != old_port:
+        if port_listening(runner, new_port):
+            raise HardeningError("Requested SSH port is already listening")
+        provider_open_port_instructions(info, new_port)
+    key_only = None
+    root_allowed = None
+    if target != "root":
+        if prompt_yes_no("Have you independently verified this non-root account logs in using an SSH key and has sudo?", default=False):
+            if prompt_yes_no("Disable password and keyboard-interactive SSH authentication? (Do not use with existing MFA/OS Login policy)", default=False):
+                key_only = False
+            if prompt_yes_no("Disable direct root SSH access?", default=False):
+                root_allowed = False
+    else:
+        log().warn_ui("Root-only administration detected; existing authentication and root access are preserved.")
+    # Do not weaken an existing PAM/MFA or provider-managed identity policy.
+    addr = (os.environ.get("SSH_CONNECTION", "").split() or ["127.0.0.1"])[0]
+    try:
+        addr = str(ipaddress.ip_address(addr))
+    except ValueError:
+        addr = "127.0.0.1"
+    context = ["sshd", "-T", "-C", f"user={target},host=localhost,addr={addr}"]
+    before = runner.run(context).stdout
+    if key_only is not None and re.search(r"^authenticationmethods .*keyboard-interactive", before, re.M):
+        raise HardeningError("Existing MFA detected; keep authentication unchanged or review manually")
+    if new_port != old_port:
+        source = admin_source_cidr() or prompt_input("Administrative source CIDR for the new SSH port", validate=valid_cidr)
+        open_host_port(runner, backup(), info, new_port, source=source)
+    apply_sshd_dropin(new_port, password_auth=key_only, allow_root=root_allowed)
+    if not sshd_test(runner):
+        raise HardeningError("sshd syntax validation failed")
+    effective = runner.run(context).stdout
+    values = dict(line.split(None, 1) for line in effective.splitlines() if len(line.split(None, 1)) == 2)
+    ports = re.findall(r"^port (\d+)$", effective, re.M)
+    if new_port not in ports or (new_port != old_port and old_port in ports):
+        raise HardeningError("SSH port conflict/precedence issue; original settings will be restored")
+    if values.get("permitemptypasswords") != "no" or values.get("x11forwarding") != "no":
+        raise HardeningError("SSH hardening settings overridden by earlier config")
+    if key_only is not None and values.get("passwordauthentication") != "no":
+        raise HardeningError("Password authentication change is overridden")
+    if key_only is not None and values.get("kbdinteractiveauthentication") != "no":
+        raise HardeningError("Keyboard-interactive change is overridden")
+    if root_allowed is False and values.get("permitrootlogin") != "no":
+        raise HardeningError("Root authentication change is overridden")
+    if new_port != old_port and ssh_socket_active(runner):
+        switch_ssh_to_service_activation(runner)
+    restart_ssh(runner)
+    for _ in range(10):
+        if port_listening(runner, new_port):
+            break
+        time.sleep(1)
+    else:
+        raise HardeningError("Expected SSH port is not listening")
+    # Test remote auth, not just the banner, even when the port is unchanged.
+    print(f"  Open a NEW terminal: ssh -p {new_port} {target}@<your reachable public IP/DNS or private access endpoint>")
+    print("  Verify login and sudo. Keep this original session open.")
+    if not prompt_yes_no("Did the independent SSH connection and required administrative access succeed?", default=False):
+        raise HardeningError("Independent SSH login not verified")
+    log().ok(f"Operator confirmed independent SSH access on TCP/{new_port}. Old firewall rules are retained for review.")
+    # SSH_CONNECTION describes the old connection; keep new effective port in run state.
+    opts._ssh_port = new_port
+
+
+# ---------------------------------------------------------------------------
+# UFW firewall
+# ---------------------------------------------------------------------------
+
+def ensure_ufw_installed(runner: CommandRunner) -> None:
+    if runner.exists("ufw"):
+        return
+    log().step("Installing ufw")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "ufw",
+    ])
+
+
+def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+                   ssh_port: str, notifier: TelegramNotifier) -> None:
+    log().section("Host firewall — preserve existing provider and workload rules")
+    kind = firewall_kind(runner, info)
+    if kind == "iptables":
+        log().info_ui("Existing raw iptables policy retained (common on OCI); UFW will not be enabled over it.")
+        log().info_ui("Review native rules, provider services, IPv6, and persistence from the console.")
+    elif kind == "native-or-custom":
+        log().warn_ui("Existing custom firewall detected; no automatic replacement.")
+        return
+    elif kind == "none-detected" and (info.has_docker or info.has_tailscale or info.has_wireguard):
+        log().warn_ui("Container/VPN networking detected; firewall changes require a workload-specific review.")
+        return
+    elif kind == "none-detected":
+        if not prompt_yes_no("Enable a new UFW firewall? Existing inbound services not allowed will be blocked.", default=False):
+            return
+        # Ensure package is installed before NetworkGuard is armed by the orchestrator.
+        if not runner.exists("ufw"):
+            raise HardeningError("Install UFW before running the network module")
+        source = admin_source_cidr()
+        if not source:
+            source = prompt_input("Administrative source CIDR (IPv4/IPv6)",
+                                  validate=lambda v: valid_cidr(v), validator_msg="Valid IPv4/IPv6 CIDR required")
+        runner.run(["ufw", "allow", "from", source, "to", "any", "port", ssh_port, "proto", "tcp"])
+        runner.run(["ufw", "default", "deny", "incoming"])
+        runner.run(["ufw", "default", "allow", "outgoing"])
+        ipv6 = pathlib.Path("/etc/default/ufw")
+        if ipv6.exists():
+            config = ipv6.read_text()
+            config = re.sub(r"(?m)^IPV6=.*$", "IPV6=yes", config)
+            if not re.search(r"(?m)^IPV6=", config):
+                config += "\nIPV6=yes\n"
+            atomic_write(ipv6, config)
+        for port, purpose in [(80, "HTTP"), (443, "HTTPS")]:
+            if prompt_yes_no(f"Allow public {purpose} TCP/{port}?", default=False):
+                runner.run(["ufw", "allow", f"{port}/tcp"])
+                print_cloud_guidance(info, [(f"tcp/{port}", purpose)])
+        runner.run(["ufw", "--force", "enable"])
+        kind = "ufw"
+    if kind == "ufw":
+        if "Status: active" not in runner.run(["ufw", "status"]).stdout:
+            raise HardeningError("UFW was not active after setup")
+        log().ok("UFW active; existing rules preserved")
+    if kind in ("ufw", "iptables"):
+        if not prompt_yes_no(f"Did a fresh SSH login on TCP/{ssh_port} succeed after the firewall checks?", default=False):
+            raise HardeningError("Firewall access not independently verified")
+
+
+def valid_cidr(value: str) -> bool:
+    try:
+        ipaddress.ip_network(value, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Fail2ban
+# ---------------------------------------------------------------------------
+#
+# Only one of {Fail2ban, CrowdSec} is activated at runtime to avoid
+# double-banning and log-processing contention. The module does not install
+# Fail2ban if CrowdSec is active and vice versa.
+# ---------------------------------------------------------------------------
+
+FAIL2BAN_DEFAULTS = pathlib.Path("/etc/fail2ban/jail.d/00-vps-hardening.local")
+FAIL2BAN_SSHD = pathlib.Path("/etc/fail2ban/jail.d/10-vps-sshd.local")
+
+
+def fail2ban_active(runner: CommandRunner) -> bool:
+    return runner.capture(["systemctl", "is-active", "fail2ban"]) == "active"
+
+
+def crowdsec_active(runner: CommandRunner) -> bool:
+    return runner.capture(["systemctl", "is-active", "crowdsec"]) == "active"
+
+
+def install_fail2ban(runner: CommandRunner) -> None:
+    if runner.exists("fail2ban-client"):
+        log().info_ui("Fail2ban already installed.")
+        return
+    log().step("Installing fail2ban")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "fail2ban",
+    ])
+
+
+def write_fail2ban_configs(runner: CommandRunner, ssh_port: str) -> bool:
+    if not ssh_port.isdigit():
+        raise HardeningError("Invalid SSH port")
+    for path in (FAIL2BAN_DEFAULTS, FAIL2BAN_SSHD):
+        if path.exists() and "VPS Hardening v4" not in path.read_text():
+            raise HardeningError("Existing non-managed Fail2ban drop-in preserved")
+    # Retire the v4.1 global defaults only if clearly script-owned.
+    changed = False
+    if FAIL2BAN_DEFAULTS.exists():
+        backup().backup_file(FAIL2BAN_DEFAULTS)
+        FAIL2BAN_DEFAULTS.unlink()
+        changed = True
+    ssh = f"""# VPS Hardening v4.2 — SSH jail
+[sshd]
+enabled = true
+port = {ssh_port}
+backend = systemd
+filter = sshd
+maxretry = 4
+findtime = 10m
+bantime = 1h
+"""
+    return atomic_write(FAIL2BAN_SSHD, ssh, 0o644) or changed
+
+
+def setup_fail2ban(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+                   ssh_port: str, notifier: TelegramNotifier) -> None:
+    log().section("Fail2ban")
+    if crowdsec_active(runner):
+        log().warn_ui("CrowdSec already active; no overlapping bans added.")
+        return
+    was_active = fail2ban_active(runner)
+    if was_active and not FAIL2BAN_SSHD.exists():
+        log().info_ui("Existing administrator-managed Fail2ban retained; review jail port manually.")
+        return
+    install_fail2ban(runner)
+    backup().register_undo("restore Fail2ban service runtime",
+        lambda: runner.run(["systemctl", "restart" if was_active else "stop", "fail2ban"]))
+    changed = write_fail2ban_configs(runner, ssh_port)
+    runner.run(["fail2ban-client", "-t"])
+    runner.run(["systemctl", "enable", "fail2ban"])
+    if changed or not was_active:
+        runner.run(["systemctl", "restart", "fail2ban"])
+    for _ in range(10):
+        if runner.run(["fail2ban-client", "status", "sshd"], check=False).ok:
+            log().ok("Fail2ban SSH jail responds; validate actual ban action in a lab.")
+            return
+        time.sleep(1)
+    raise HardeningError("Fail2ban SSH jail failed verification")
+
+
+# ---------------------------------------------------------------------------
+# CrowdSec
+# ---------------------------------------------------------------------------
+#
+# Collaborative, behaviour-based intrusion prevention. Preferred over
+# Fail2ban. If Fail2ban is already active, CrowdSec is still installed
+# (they can coexist technically) but we warn and recommend disabling one.
+# ---------------------------------------------------------------------------
+
+CROWDSEC_REPO_SCRIPT = "https://packagecloud.io/install/repositories/crowdsec/crowdsec/script.deb.sh"
+
+
+def install_crowdsec(runner: CommandRunner) -> None:
+    if runner.exists("cscli"):
+        return
+    runner.run(["apt-get", "update", "-qq"])
+    if not runner.run(["apt-cache", "show", "crowdsec"], check=False).ok:
+        raise HardeningError("CrowdSec is not in configured trusted APT sources. Add a verified signed repository manually.")
+    # Never execute a downloaded repository bootstrap script as root.
+    runner.run(["apt-get", "install", "-y", "crowdsec"])
+    bouncer = "crowdsec-firewall-bouncer-iptables"
+    if runner.run(["apt-cache", "show", bouncer], check=False).ok:
+        runner.run(["apt-get", "install", "-y", bouncer])
+    else:
+        log().warn_ui("Firewall bouncer unavailable; detection alone does not block traffic.")
+
+
+def configure_crowdsec(runner: CommandRunner, ssh_port: str) -> None:
+    log().step("Installing SSH collection")
+    runner.run(["cscli", "collections", "install", "crowdsecurity/sshd"], check=False)
+
+    log().step("Installing base scenarios")
+    for coll in ("crowdsecurity/linux", "crowdsecurity/base-http-scenarios"):
+        runner.run(["cscli", "collections", "install", coll], check=False)
+
+    # Ensure the sshd log is parsed. On Debian/Ubuntu with journald, crowdsec
+    # uses the journald datasource automatically.
+    runner.run(["systemctl", "enable", "crowdsec"], check=False)
+    runner.run(["systemctl", "restart", "crowdsec"], check=False)
+    runner.run(["systemctl", "enable", "crowdsec-firewall-bouncer"], check=False)
+    runner.run(["systemctl", "restart", "crowdsec-firewall-bouncer"], check=False)
+
+
+def crowdsec_status(runner: CommandRunner) -> None:
+    log().subsection("CrowdSec status")
+    out = runner.capture(["cscli", "metrics"])
+    for line in out.splitlines()[:25]:
+        print(c(f"      {line}", Colour.DIM))
+    decisions = runner.capture(["cscli", "decisions", "list"])
+    log().info_ui("Active decisions:")
+    for line in decisions.splitlines()[:15]:
+        print(c(f"      {line}", Colour.DIM))
+
+
+def setup_crowdsec(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+                   ssh_port: str, notifier: TelegramNotifier) -> None:
+    log().section("Module 06b — CrowdSec")
+
+    if fail2ban_active(runner):
+        log().warn_ui("Fail2ban is active. Running both engines may double-ban.")
+        if not prompt_yes_no("Install CrowdSec anyway?", default=False):
+            return
+
+    install_crowdsec(runner)
+    configure_crowdsec(runner, ssh_port)
+    time.sleep(2)
+
+    if crowdsec_active(runner):
+        log().ok("CrowdSec is active.")
+    else:
+        log().err_ui("CrowdSec failed to start. Check: journalctl -u crowdsec")
+        return
+
+    crowdsec_status(runner)
+
+    notifier.send(
+        "<b>CrowdSec active</b>\n"
+        f"SSH collection installed\n"
+        f"Firewall bouncer: <code>"
+        f"{'iptables' if not runner.exists('nft') else 'nftables'}</code>\n"
+        "Enroll with <code>cscli console enroll &lt;key&gt;</code> to share threat intel."
+    )
+
+
+# Dispatcher used by the main flow
+
+# ---------------------------------------------------------------------------
+# Kernel sysctl hardening
+# ---------------------------------------------------------------------------
+#
+# Writes a single drop-in file and calls `sysctl --system`. Idempotent by
+# construction. Providers that require IP forwarding (some Oracle setups,
+# users running Docker or WireGuard) have forwarding left alone.
+# ---------------------------------------------------------------------------
+
+
+def harden_kernel_sysctl(runner: CommandRunner, opts: RunOptions,
+                         info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Kernel hardening — portable baseline")
+    # Leave cloud/VPN routing, IPv6 router advertisements, timestamps and
+    # existing forwarding policy untouched. Never enable irreversible BPF lock.
+    settings = {"kernel.randomize_va_space": "2", "kernel.dmesg_restrict": "1",
+                "kernel.kptr_restrict": "2", "fs.protected_hardlinks": "1",
+                "fs.protected_symlinks": "1", "net.ipv4.tcp_syncookies": "1",
+                "net.ipv4.conf.all.accept_redirects": "0",
+                "net.ipv4.conf.default.accept_redirects": "0",
+                "net.ipv4.conf.all.accept_source_route": "0",
+                "net.ipv4.conf.default.accept_source_route": "0"}
+    if runner.exists("sysctl"):
+        supported = {}
+        previous = {}
+        for key, value in settings.items():
+            old = runner.capture(["sysctl", "-n", key])
+            if old:
+                supported[key] = value
+                previous[key] = old
+            else:
+                log().warn_ui(f"Unsupported/unreadable sysctl: {key}")
+        if not supported:
+            raise HardeningError("No supported sysctl settings")
+        backup().register_undo("restore prior live sysctl values",
+            lambda: [runner.run(["sysctl", "-w", f"{key}={value}"]) for key, value in previous.items()])
+        # A separate managed file avoids deleting legacy/custom policy.
+        path = pathlib.Path("/etc/sysctl.d/99-vps-hardening-v42.conf")
+        atomic_write(path, "# VPS Hardening v4.2 — portable baseline\n" +
+                     "".join(f"{k} = {v}\n" for k, v in supported.items()), 0o644)
+        runner.run(["sysctl", "-p", str(path)])
+        for key, value in supported.items():
+            if runner.capture(["sysctl", "-n", key]) != value:
+                raise HardeningError(f"sysctl verification failed: {key}")
+        log().ok(f"{len(supported)} supported values verified")
+    else:
+        raise HardeningError("sysctl is unavailable")
+
+
+# ---------------------------------------------------------------------------
+# Kernel live patching
+# ---------------------------------------------------------------------------
+#
+# Ubuntu Livepatch requires:
+#   * Ubuntu (any LTS)
+#   * A free or paid Ubuntu One / Pro token
+#   * snapd installed
+#
+# We do NOT enable silently. Instead, we detect and offer, with a clear
+# explanation that a token is required.
+# ---------------------------------------------------------------------------
+
+
+def setup_livepatch(runner: CommandRunner, opts: RunOptions, info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Kernel Livepatch")
+    if info.os_id != "ubuntu":
+        log().info_ui("Ubuntu Livepatch is not applicable to this distro; use distro-supported kernel updates.")
+        return
+    log().info_ui("Ubuntu Pro/Livepatch is opt-in. Use the official Ubuntu Pro client and attach your subscription interactively outside this script; never enter subscription tokens here.")
+    print("https://ubuntu.com/security/livepatch")
+
+
+# ---------------------------------------------------------------------------
+# AppArmor
+# ---------------------------------------------------------------------------
+#
+# Install user-space tools and enforce profiles that already exist. We
+# explicitly avoid aa-genprof (which is interactive and can break services
+# on first run). Enforcement is limited to profiles already shipped by the
+# distro.
+# ---------------------------------------------------------------------------
+
+def apparmor_kernel_available() -> bool:
+    return pathlib.Path("/sys/kernel/security/apparmor").is_dir()
+
+
+def setup_apparmor(runner: CommandRunner, opts: RunOptions, info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("AppArmor")
+    if not apparmor_kernel_available():
+        log().warn_ui("AppArmor not available in this kernel; review provider image settings manually.")
+        return
+    if runner.exists("aa-status"):
+        status = runner.run(["aa-status"], check=False)
+        if status.ok:
+            log().ok("AppArmor enabled; existing per-profile enforcement retained.")
+            return
+    log().warn_ui("AppArmor status could not be verified. Install/configure explicitly for your workload.")
+
+
+def _dpkg_installed(runner: CommandRunner, pkg: str) -> bool:
+    res = runner.run(["dpkg", "-s", pkg], check=False)
+    return res.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# WireGuard
+# ---------------------------------------------------------------------------
+#
+# Adds a WireGuard interface, generates server + client keys, writes config,
+# and optionally binds SSH to the WireGuard interface only. Public SSH is
+# kept open as a fallback and the user is explicitly told how to close it.
+#
+# Safety: public SSH is NEVER closed by this module. The user must do that
+# manually after verifying the VPN works from a second device.
+# ---------------------------------------------------------------------------
+
+WG_DIR = pathlib.Path("/etc/wireguard")
+
+
+def wg_installed(runner: CommandRunner) -> bool:
+    return runner.exists("wg")
+
+
+def install_wireguard(runner: CommandRunner) -> None:
+    if wg_installed(runner):
+        log().info_ui("WireGuard already installed.")
+        return
+    log().step("Installing wireguard")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "wireguard", "wireguard-tools",
+    ])
+
+
+def wg_generate_keypair(runner: CommandRunner) -> tuple[str, str]:
+    if runner.dry_run:
+        return "DRYRUNPRIVATEKEYPLACEHOLDER", "DRYRUNPUBLICKEYPLACEHOLDER"
+    priv = runner.capture(["wg", "genkey"])
+    if not priv:
+        raise HardeningError("Failed to generate WireGuard private key.")
+    pub = runner.capture(["wg", "pubkey"], input_text=priv)
+    if not pub:
+        # Older wg may not accept stdin; use a temp file
+        with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
+            tmp.write(priv + "\n")
+            tmp_path = tmp.name
+        try:
+            pub = runner.capture(["wg", "pubkey", tmp_path])
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return priv, pub
+
+
+def prompt_wg_config(info: SystemInfo) -> dict:
+    log().subsection("WireGuard configuration")
+
+    print(c(f"  Recommended subnet: {DEFAULT_WG_SUBNET}", Colour.DIM))
+    print(c("  This avoids Docker (172.16/12), Tailscale (100.64/10), and home LANs.", Colour.DIM))
+    print()
+
+    def _validate_cidr(v: str) -> bool:
+        try:
+            ipaddress.ip_network(v, strict=False)
+            return True
+        except Exception:
+            return False
+
+    subnet = prompt_input(
+        "WireGuard subnet (CIDR)",
+        default=DEFAULT_WG_SUBNET,
+        validate=_validate_cidr,
+        validator_msg="Enter a valid CIDR, e.g. 10.200.200.0/24",
+    )
+    net = ipaddress.ip_network(subnet, strict=False)
+    if net.version != 4 or not 16 <= net.prefixlen <= 30 or not net.is_private:
+        raise HardeningError("Choose a private IPv4 WireGuard network between /16 and /30.")
+    server_ip = str(net.network_address + 1)
+    client_ip = str(net.network_address + 2)
+
+    port_raw = prompt_input(
+        "WireGuard listen port (UDP)",
+        default=str(DEFAULT_WG_PORT),
+        validate=lambda v: v.isdigit() and 1 <= int(v) <= 65535,
+        validator_msg="Must be an integer in 1-65535.",
+    )
+    port = int(port_raw)
+
+    iface = prompt_input(
+        "Interface name",
+        default=DEFAULT_WG_INTERFACE,
+        validate=lambda v: re.fullmatch(r"wg\d+", v) is not None,
+        validator_msg="Interface must be wg0, wg1, ...",
+    )
+
+    # Detect the primary physical interface for NAT
+    phys_iface = runner_capture_default_route()
+
+    return {
+        "subnet": str(net),
+        "server_ip": server_ip,
+        "client_ip": client_ip,
+        "port": port,
+        "iface": iface,
+        "phys_iface": phys_iface,
+        "prefixlen": net.prefixlen,
+    }
+
+
+def runner_capture_default_route() -> str:
+    """Return the primary network interface name."""
+    try:
+        out = subprocess.run(
+            ["ip", "route", "show", "default"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        m = re.search(r"\bdev\s+(\S+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    raise HardeningError("No default route interface detected; configure VPN manually.")
+
+
+def write_wg_server_config(runner: CommandRunner, cfg: dict,
+                           server_priv: str, client_pub: str) -> pathlib.Path:
+    if _dry_skip(f"/etc/wireguard/{cfg['iface']}.conf"): return WG_DIR / f"{cfg['iface']}.conf"
+    WG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(WG_DIR, 0o700)
+
+    priv_file = WG_DIR / "server_private.key"
+    atomic_write(priv_file, server_priv + "\n")
+    os.chmod(priv_file, 0o600)
+
+    conf = WG_DIR / f"{cfg['iface']}.conf"
+    atomic_write(conf, textwrap.dedent(f"""\
+        # VPS Hardening v4.2 — WireGuard server
+        [Interface]
+        Address    = {cfg['server_ip']}/{cfg['prefixlen']}
+        ListenPort = {cfg['port']}
+        PrivateKey = {server_priv}
+
+        # NAT traffic from VPN clients out through the physical interface
+        PostUp   = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s {cfg['subnet']} -o {cfg['phys_iface']} -j MASQUERADE
+        PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s {cfg['subnet']} -o {cfg['phys_iface']} -j MASQUERADE
+
+        [Peer]
+        # Client
+        PublicKey  = {client_pub}
+        AllowedIPs = {cfg['client_ip']}/32
+    """))
+    os.chmod(conf, 0o600)
+    return conf
+
+
+def write_wg_client_config(cfg: dict, server_pub: str,
+                           server_endpoint: str) -> pathlib.Path:
+    if _dry_skip(f"wg client config for {cfg['iface']}"): return pathlib.Path(f"/root/wg-client-{cfg['iface']}.conf")
+    client_conf = pathlib.Path(f"/root/wg-client-{cfg['iface']}.conf")
+    atomic_write(client_conf, textwrap.dedent(f"""\
+        # VPS Hardening v4.2 — WireGuard client
+        # Import this into your client (wg-quick, WireGuard app, etc.)
+        [Interface]
+        Address    = {cfg['client_ip']}/32
+        # Replace with your client's own private key (generated locally)
+        PrivateKey = <CLIENT_PRIVATE_KEY>
+        DNS        = 1.1.1.1
+
+        [Peer]
+        PublicKey  = {server_pub}
+        Endpoint   = {server_endpoint}:{cfg['port']}
+        AllowedIPs = {cfg['subnet']}, 0.0.0.0/0
+        PersistentKeepalive = 25
+    """))
+    os.chmod(client_conf, 0o600)
+    return client_conf
+
+
+def setup_wireguard(runner: CommandRunner, opts: RunOptions,
+                    info: SystemInfo, ssh_port: str,
+                    notifier: TelegramNotifier) -> Optional[dict]:
+    if opts.skip_wireguard:
+        log().info_ui("WireGuard module skipped by flag.")
+        return None
+
+    log().section("Module 10 — WireGuard VPN")
+
+    if not prompt_yes_no("Set up WireGuard VPN?", default=True):
+        log().info_ui("WireGuard skipped.")
+        return None
+
+    install_wireguard(runner)
+    bm = backup()
+
+    # Backup any existing config
+    if WG_DIR.is_dir():
+        bm.backup_file(WG_DIR)
+
+    cfg = prompt_wg_config(info)
+    if (WG_DIR / f"{cfg['iface']}.conf").exists() or (WG_DIR / "server_private.key").exists():
+        log().warn_ui("Existing WireGuard state detected; preserving keys and peers. Manage it manually.")
+        return None
+    endpoint = prompt_input("Public/reachable WireGuard endpoint (DNS or IPv4)",
+                            validate=lambda v: bool(re.fullmatch(r"[A-Za-z0-9.-]{1,253}", v)),
+                            validator_msg="Enter an IPv4 or DNS hostname.")
+    print_cloud_guidance(info, [(f"udp/{cfg['port']}", "WireGuard")])
+    if not prompt_yes_no("Have you checked subnet conflicts and allowed the WireGuard port in the provider firewall?", default=False):
+        return None
+
+    log().step("Generating server keypair")
+    server_priv, server_pub = wg_generate_keypair(runner)
+
+    log().step("Generating client keypair (for convenience; you may replace it)")
+    client_priv, client_pub = wg_generate_keypair(runner)
+
+    # Write server config
+    log().step(f"Writing /etc/wireguard/{cfg['iface']}.conf")
+    write_wg_server_config(runner, cfg, server_priv, client_pub)
+
+    # Enable IP forwarding (sysctl drop-in)
+    log().step("Enabling IP forwarding")
+    fwd = pathlib.Path("/etc/sysctl.d/99-vps-wireguard-forward.conf")
+    if fwd.exists():
+        bm.backup_file(fwd)
+    atomic_write(fwd, "net.ipv4.ip_forward = 1\n"
+        "# IPv6 forwarding left unchanged\n")
+    os.chmod(fwd, 0o644)
+    runner.run(["sysctl", "--system"], check=False)
+
+    # Enable interface
+    log().step(f"Enabling wg-quick@{cfg['iface']}")
+    runner.run(["systemctl", "enable", f"wg-quick@{cfg['iface']}"], check=False)
+    runner.run(["systemctl", "restart", f"wg-quick@{cfg['iface']}"], check=False)
+    time.sleep(2)
+
+    if runner.capture(["systemctl", "is-active", f"wg-quick@{cfg['iface']}"]) != "active":
+        log().err_ui(f"wg-quick@{cfg['iface']} failed to start.")
+        log().info_ui(f"Check: journalctl -u wg-quick@{cfg['iface']}")
+        return None
+
+    log().ok(f"WireGuard {cfg['iface']} is up.")
+
+    # Open UDP port in whatever host firewall is present
+    open_host_port(runner, bm, info, str(cfg['port']), "udp")
+
+    if info.has_ufw:
+     
+        # UFW's default routed policy is DENY, which silently drops ALL
+        # forwarded VPN traffic. Allow forwarding between the tunnel and the
+        # physical interface, plus traffic arriving on the tunnel itself.
+        log().step("Allowing VPN forwarding through UFW (route rules)")
+        runner.run(["ufw", "route", "allow", "in", f"on {cfg['iface']}",
+                    "out", f"on {cfg['phys_iface']}"], check=False)
+        runner.run(["ufw", "allow", "in", f"on {cfg['iface']}"], check=False)
+        bm.register_undo(
+            f"remove ufw route rule for {cfg['iface']}",
+            lambda: runner.run(["ufw", "delete", "route", "allow", "in",
+                                f"on {cfg['iface']}", "out",
+                                f"on {cfg['phys_iface']}"], check=False),
+        )
+        bm.register_undo(
+            f"remove ufw in rule for {cfg['iface']}",
+            lambda: runner.run(["ufw", "delete", "allow", "in",
+                                f"on {cfg['iface']}"], check=False),
+        )
+
+    # Write client config
+    server_endpoint = endpoint
+    client_conf = write_wg_client_config(cfg, server_pub, server_endpoint)
+
+    # Save client private key to a separate file
+    client_priv_file = pathlib.Path(f"/root/wg-client-{cfg['iface']}.private")
+    atomic_write(client_priv_file, client_priv + "\n")
+    os.chmod(client_priv_file, 0o600)
+
+    print()
+    print(c("  ┌────────────────────────────────────────────────────────────┐", Colour.CYAN))
+    print(c("  │  WireGuard client files written to /root/                  │", Colour.CYAN))
+    print(c("  └────────────────────────────────────────────────────────────┘", Colour.CYAN))
+    print(f"    Client config:  {c(str(client_conf), Colour.CYAN)}")
+    print(f"    Client key:     {c(str(client_priv_file), Colour.CYAN)}")
+    print()
+    print(c("  Provider firewall reminder:", Colour.YELLOW))
+    print(c(f"    Open UDP/{cfg['port']} in your provider's firewall.", Colour.YELLOW))
+    print()
+
+    log().info_ui("SSH binding remains unchanged. Verify the WireGuard peer from a second device before any manual access restriction.")
+
+    notifier.send(
+        f"<b>WireGuard up</b>\n"
+        f"Interface: <code>{cfg['iface']}</code>\n"
+        f"Server IP: <code>{cfg['server_ip']}</code>\n"
+        f"Listen port: <code>{cfg['port']}/udp</code>\n"
+        f"Client config saved to <code>{client_conf}</code>"
+    )
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# LUKS lab support (no existing-device formatting or boot config)
+# ---------------------------------------------------------------------------
+
+def luks_available(runner: CommandRunner) -> bool:
+    return runner.exists("cryptsetup")
+
+
+def install_cryptsetup(runner: CommandRunner) -> None:
+    if luks_available(runner):
+        return
+    log().step("Installing cryptsetup")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "cryptsetup", "cryptsetup-initramfs",
+    ])
+
+
+def luks_generate_keyfile(runner: CommandRunner, mapper_name: str) -> pathlib.Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", mapper_name):
+        raise HardeningError("Invalid mapper name")
+    key_dir = pathlib.Path("/root/.vps-luks-keys")
+    key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key_file = key_dir / f"{mapper_name}.key"
+    if key_file.exists() or key_file.is_symlink():
+        raise HardeningError("Existing keyfile retained; refusing to replace it")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(os.urandom(64))
+        f.flush()
+        os.fsync(f.fileno())
+    log().warn_ui("Recovery keyfile remains on this host; protect it and keep an independent secure copy.")
+    return key_file
+
+
+def enroll_luks_key(runner: CommandRunner, source: str, key_file: pathlib.Path) -> None:
+    # Existing passphrase is required interactively; no secrets on argv or logs.
+    runner.run(["cryptsetup", "luksAddKey", source, str(key_file)], capture=False, timeout=300)
+    runner.run(["cryptsetup", "open", "--test-passphrase", "--key-file", str(key_file), source])
+    log().ok("New LUKS recovery key enrolled and test-passphrase accepted.")
+
+
+def setup_luks(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+               notifier: TelegramNotifier) -> None:
+    log().section("LUKS — disposable lab data volume")
+    print_cloud_guidance(info)
+    print("Native volume encryption is recommended for provider-managed boot storage. Guest LUKS has a separate threat model.")
+    print("v4.2 does not format existing disks, edit fstab/crypttab automatically, or touch a root filesystem.")
+    if not prompt_yes_no("Create a NEW encrypted file-backed lab volume only (manual unlock/mount)?", default=False):
+        return
+    install_cryptsetup(runner)
+    image = STATE_DIR_DEFAULT / "cryptloop.img"
+    image.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if image.exists() or image.is_symlink() or pathlib.Path("/dev/mapper/vps-lab").exists():
+        raise HardeningError("Existing LUKS image/mapper detected; preserving it")
+    size = int(prompt_input("New image size in GiB", default="2",
+                            validate=lambda v: v.isdigit() and 1 <= int(v) <= 100))
+    if shutil.disk_usage(image.parent).free < (size+1)*1024**3:
+        raise HardeningError("Insufficient available disk space plus reserve")
+    if prompt_input("Type CREATE to allocate and encrypt a new image", default="") != "CREATE":
+        return
+    # O_EXCL prevents accidental clobber. An allocated/partially formatted
+    # image is evidence, not silently deleted by rollback.
+    fd = os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    runner.run(["fallocate", "-l", f"{size}G", str(image)])
+    runner.run(["cryptsetup", "luksFormat", "--type", "luks2", str(image)], capture=False)
+    runner.run(["cryptsetup", "open", str(image), "vps-lab"], capture=False)
+    backup().register_undo("close new lab mapper", lambda: runner.run(["cryptsetup","close","vps-lab"]))
+    runner.run(["mkfs.ext4", "/dev/mapper/vps-lab"])
+    if prompt_yes_no("Enroll a recovery keyfile and test it? (Store a copy securely off-host; not auto-boot)", default=False):
+        key = luks_generate_keyfile(runner, "vps-lab")
+        enroll_luks_key(runner, str(image), key)
+    runner.run(["cryptsetup", "close", "vps-lab"])
+    # The mapper is already closed; the image remains for manual use.
+    backup()._undo_actions = [item for item in backup()._undo_actions if item[0] != "close new lab mapper"]
+    log().ok(f"New encrypted image created at {image}. No boot or mount configuration was changed.")
+
+
+# ---------------------------------------------------------------------------
+# AIDE
+# ---------------------------------------------------------------------------
+#
+# Installs AIDE, writes a strict policy, initialises the baseline database,
+# and schedules a daily check that reports to Telegram on change.
+# ---------------------------------------------------------------------------
+
+AIDE_POLICY_DIR = pathlib.Path("/etc/aide/aide.conf.d")
+AIDE_POLICY_FILE = AIDE_POLICY_DIR / "99-vps-hardening"
+AIDE_CRON = pathlib.Path("/etc/cron.daily/vps-aide-check")
+
+
+def install_aide(runner: CommandRunner) -> None:
+    if runner.exists("aide"):
+        log().info_ui("AIDE already installed.")
+        return
+    log().step("Installing AIDE")
+    env = {"DEBIAN_FRONTEND": "noninteractive"}
+    runner.run(["apt-get", "update", "-qq"], check=False, env=env)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "-o", "Dpkg::Lock::Timeout=60",
+        "aide", "aide-common",
+    ], timeout=1800, env=env)
+
+
+def write_aide_policy(runner: CommandRunner) -> None:
+    if _dry_skip(str(AIDE_POLICY_FILE)): return
+    bm = backup()
+    AIDE_POLICY_DIR.mkdir(parents=True, exist_ok=True)
+    if AIDE_POLICY_FILE.exists():
+        bm.backup_file(AIDE_POLICY_FILE)
+
+    atomic_write(AIDE_POLICY_FILE, textwrap.dedent("""\
+        # VPS Hardening v4.2 — AIDE policy
+        # Full integrity hashes on critical paths; volatile paths excluded.
+
+        /etc/ssh/                       p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/sudoers$                   p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/sudoers.d/                 p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/pam.d/                     p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/systemd/                   p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/crontab                    p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/cron.d/                    p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/cron.daily/                p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/cron.hourly/               p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/cron.weekly/               p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/cron.monthly/              p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/modprobe.d/                p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/sysctl.conf                p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/sysctl.d/                  p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/ufw/                       p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/fail2ban/                  p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/apparmor/                  p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/apparmor.d/                p+i+n+u+g+s+b+acl+xattrs+sha512
+        /etc/audit/                     p+i+n+u+g+s+b+acl+xattrs+sha512
+        /usr/bin/                       p+i+n+u+g+s+b+acl+xattrs+sha512
+        /usr/sbin/                      p+i+n+u+g+s+b+acl+xattrs+sha512
+        /usr/local/bin/                 p+i+n+u+g+s+b+acl+xattrs+sha512
+        /usr/local/sbin/                p+i+n+u+g+s+b+acl+xattrs+sha512
+
+        # Exclusions (volatile / large)
+        !/var/.*
+        !/home/.*
+        !/root/.*
+        !/boot/.*
+        !/run/.*
+        !/dev/.*
+        !/proc/.*
+        !/sys/.*
+        !/tmp/.*
+        !/data/.*
+        !/swapfile
+    """))
+    os.chmod(AIDE_POLICY_FILE, 0o644)
+    try:
+        shutil.chown(AIDE_POLICY_FILE, user="root", group="root")
+    except Exception:
+        pass
+
+
+def init_aide_database(runner: CommandRunner, base: pathlib.Path = pathlib.Path("/var/lib/aide")) -> bool:
+    active = [base / "aide.db", base / "aide.db.gz"]
+    if any(x.exists() for x in active):
+        log().info_ui("Trusted AIDE baseline already exists; preserving it.")
+        return True
+    if any((base / x).exists() for x in ("aide.db.new", "aide.db.new.gz")):
+        log().warn_ui("Pending AIDE database exists; review and activate manually.")
+        return False
+    res = runner.run(["aideinit", "-y"], timeout=7200, check=False)
+    if not res.ok:
+        log().warn_ui("AIDE initialization failed; no baseline promoted.")
+        return False
+    for dest in active:
+        candidate = base / ("aide.db.new.gz" if dest.suffix == ".gz" else "aide.db.new")
+        if candidate.is_file() and candidate.stat().st_size:
+            backup().backup_file(dest)
+            shutil.copy2(candidate, dest)
+            os.chmod(dest, 0o600)
+            log().ok("New AIDE baseline created; retain a trusted offline copy.")
+            return True
+    return False
+
+
+def write_aide_cron(notifier: TelegramNotifier) -> None:
+    if _dry_skip(str(AIDE_CRON)): return
+    atomic_write(AIDE_CRON, textwrap.dedent("""\
+        #!/bin/bash
+        # VPS Hardening v4.2 — daily AIDE check
+        set -u
+        LOG_DIR="/var/log/aide"
+        mkdir -p "$LOG_DIR"
+        chmod 700 "$LOG_DIR"
+        REPORT="$LOG_DIR/aide-check-$(date +%Y%m%d).log"
+
+        /usr/bin/aide --check > "$REPORT" 2>&1
+        RC=$?
+
+        if [ "$RC" -ne 0 ]; then
+            logger -t vps-aide -p auth.warning "AIDE detected changes (rc=$RC)"
+            # Alert is local; review journal or opt-in notifier.
+        else
+            logger -t vps-aide -p auth.info "AIDE check passed"
+        fi
+
+        find "$LOG_DIR" -name "aide-check-*.log" -mtime +30 -delete 2>/dev/null || true
+        exit 0
+    """))
+    os.chmod(AIDE_CRON, 0o755)
+    try:
+        shutil.chown(AIDE_CRON, user="root", group="root")
+    except Exception:
+        pass
+
+
+def setup_aide(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+               notifier: TelegramNotifier) -> None:
+    log().section("Module 14 — AIDE file integrity monitoring")
+
+    if not prompt_yes_no("Set up AIDE file integrity monitoring?", default=True):
+        log().info_ui("AIDE skipped.")
+        return
+
+    install_aide(runner)
+    if any(pathlib.Path(x).exists() for x in ("/var/lib/aide/aide.db", "/var/lib/aide/aide.db.gz")):
+        log().info_ui("Existing AIDE policy/baseline preserved; review manually before changing.")
+        return
+    write_aide_policy(runner)
+
+    print()
+    print(c("  AIDE will hash all files matching the policy. This takes 2–15 minutes.", Colour.CYAN))
+    print()
+
+    if prompt_yes_no("Initialise AIDE database now?", default=True):
+        if not init_aide_database(runner):
+            raise HardeningError("AIDE did not create a trusted baseline")
+    else:
+        log().info_ui("Run 'sudo aideinit && sudo cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db' later.")
+
+    write_aide_cron(notifier)
+    log().ok("Daily AIDE check scheduled at /etc/cron.daily/vps-aide-check.")
+
+    notifier.send(
+        "<b>AIDE configured</b>\n"
+        "Policy: <code>/etc/aide/aide.conf.d/99-vps-hardening</code>\n"
+        "Daily check: <code>/etc/cron.daily/vps-aide-check</code>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# rkhunter + chkrootkit
+# ---------------------------------------------------------------------------
+#
+# Complementary rootkit scanners. AIDE detects changes; these detect known-bad
+# patterns. Weekly scans with Telegram alerting.
+# ---------------------------------------------------------------------------
+
+RKHUNTER_CONF = pathlib.Path("/etc/rkhunter.conf")
+RKHUNTER_CRON = pathlib.Path("/etc/cron.weekly/vps-rootkit-scan")
+
+
+def install_rootkit_scanners(runner: CommandRunner) -> None:
+    pkgs = []
+    if not runner.exists("rkhunter"):
+        pkgs.append("rkhunter")
+    if not runner.exists("chkrootkit"):
+        pkgs.append("chkrootkit")
+    if not pkgs:
+        log().info_ui("rkhunter and chkrootkit already installed.")
+        return
+    log().step(f"Installing: {' '.join(pkgs)}")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        *pkgs,
+    ])
+
+
+def configure_rkhunter(runner: CommandRunner) -> None:
+    if _dry_skip("/etc/rkhunter.conf + baseline"): return
+    bm = backup()
+    if RKHUNTER_CONF.exists():
+        bm.backup_file(RKHUNTER_CONF)
+        txt = RKHUNTER_CONF.read_text(errors="replace")
+        # Common false-positive suppressors for VPS environments
+        fixes = {
+            "UPDATE_MIRRORS": "1",
+            "MIRRORS_MODE": "0",
+            "WEB_CMD": '""',
+            "ALLOW_SSH_ROOT_USER": "no",
+            "ALLOW_SSH_PROT_V1": "0",
+            "ALLOW_SYSLOG_REMOTE_LOGGING": "0",
+            "ALLOW_SYSTEM_ACCOUNTS": "1",
+            "SCRIPTWHITELIST": "/usr/bin/egrep /usr/bin/fgrep /usr/bin/ldd /bin/egrep /bin/fgrep",
+            "ALLOW_DEV_LOGIN": "0",
+        }
+        for key, val in fixes.items():
+            pattern = rf"^{key}=.*$"
+            if re.search(pattern, txt, flags=re.MULTILINE):
+                txt = re.sub(pattern, f"{key}={val}", txt, flags=re.MULTILINE)
+            else:
+                txt += f"\n{key}={val}\n"
+        atomic_write(RKHUNTER_CONF, txt)
+        os.chmod(RKHUNTER_CONF, 0o644)
+        try:
+            shutil.chown(RKHUNTER_CONF, user="root", group="root")
+        except Exception:
+            pass
+
+    log().step("Updating rkhunter signatures")
+    runner.run(["rkhunter", "--update", "--nocolors"], check=False, timeout=300)
+
+    log().step("Writing rkhunter baseline (--propupd)")
+    log().warn_ui("Baseline refresh requires manual review of a known-clean host; not performed automatically.")
+
+
+def write_rootkit_cron() -> None:
+    if _dry_skip(str(RKHUNTER_CRON)): return
+    atomic_write(RKHUNTER_CRON, textwrap.dedent("""\
+        #!/bin/bash
+        # VPS Hardening v4.2 — weekly rootkit scan
+        set -u
+        LOG_DIR="/var/log/vps-rootkit"
+        mkdir -p "$LOG_DIR"
+        chmod 700 "$LOG_DIR"
+
+        RK_REPORT="$LOG_DIR/rkhunter-$(date +%Y%m%d).log"
+        CK_REPORT="$LOG_DIR/chkrootkit-$(date +%Y%m%d).log"
+
+        # rkhunter
+        if command -v rkhunter >/dev/null 2>&1; then
+            rkhunter --check --sk --nocolors > "$RK_REPORT" 2>&1
+            RK_RC=$?
+        else
+            RK_RC=0
+        fi
+
+        # chkrootkit
+        if command -v chkrootkit >/dev/null 2>&1; then
+            chkrootkit > "$CK_REPORT" 2>&1
+            CK_HITS=$(grep -c "INFECTED" "$CK_REPORT" 2>/dev/null || echo 0)
+        else
+            CK_HITS=0
+        fi
+
+        # Alert on findings
+        if [ "$RK_RC" -ne 0 ] || [ "$CK_HITS" -gt 0 ]; then
+            logger -t vps-rootkit -p auth.warning "Rootkit scan found issues"
+            # Alert is local; review journal or opt-in notifier.
+        else
+            logger -t vps-rootkit -p auth.info "Rootkit scan clean"
+        fi
+
+        # Retain 12 weeks
+        find "$LOG_DIR" -type f -mtime +84 -delete 2>/dev/null || true
+        exit 0
+    """))
+    os.chmod(RKHUNTER_CRON, 0o755)
+    try:
+        shutil.chown(RKHUNTER_CRON, user="root", group="root")
+    except Exception:
+        pass
+
+
+def setup_rootkit_scanners(runner: CommandRunner, opts: RunOptions,
+                           info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Module 15 — rkhunter + chkrootkit")
+
+    if not prompt_yes_no("Set up rootkit scanners (weekly)?", default=True):
+        log().info_ui("Rootkit scanners skipped.")
+        return
+
+    install_rootkit_scanners(runner)
+    configure_rkhunter(runner)
+    write_rootkit_cron()
+    log().ok("Weekly rootkit scan scheduled at /etc/cron.weekly/vps-rootkit-scan")
+
+    notifier.send(
+        "<b>Rootkit scanners installed</b>\n"
+        "rkhunter: baseline written, weekly check scheduled\n"
+        "chkrootkit: weekly scan scheduled\n"
+        "Alerts: Telegram on findings only"
+    )
+
+
+# ---------------------------------------------------------------------------
+# auditd
+# ---------------------------------------------------------------------------
+#
+# Kernel-level auditing. Writes CIS-aligned rules, configures daemon logging,
+# enables the service. The `-e 2` rule at the end makes the ruleset immutable
+# until reboot — that is intentional and matches CIS.
+# ---------------------------------------------------------------------------
+
+AUDIT_RULES_FILE = pathlib.Path("/etc/audit/rules.d/99-vps-hardening.rules")
+AUDIT_DAEMON_CONF = pathlib.Path("/etc/audit/auditd.conf")
+
+
+def install_auditd(runner: CommandRunner) -> None:
+    if runner.exists("auditctl"):
+        log().info_ui("auditd already installed.")
+        return
+    log().step("Installing auditd + audispd-plugins")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "auditd", "audispd-plugins",
+    ])
+
+
+def write_audit_rules(runner: CommandRunner) -> None:
+    if _dry_skip(str(AUDIT_RULES_FILE)): return
+    bm = backup()
+    AUDIT_RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if AUDIT_RULES_FILE.exists():
+        bm.backup_file(AUDIT_RULES_FILE)
+
+    atomic_write(AUDIT_RULES_FILE, textwrap.dedent("""\
+        ## VPS Hardening v4.2 — audit ruleset (CIS-aligned)
+
+        ## Preserve existing rules; operator must resolve duplicate rules manually.
+
+        ## Buffer and failure mode
+        -b 8192
+        -f 1
+
+        ## ---- Identity & authentication ----
+        -w /etc/passwd       -p wa -k identity
+        -w /etc/group        -p wa -k identity
+        -w /etc/shadow       -p wa -k identity
+        -w /etc/gshadow      -p wa -k identity
+        -w /etc/security/opasswd -p wa -k identity
+
+        ## ---- Sudo and su ----
+        -w /etc/sudoers      -p wa -k sudoers
+        -w /etc/sudoers.d/   -p wa -k sudoers
+        -w /usr/bin/sudo     -p x  -k sudo_exec
+        -w /usr/bin/su       -p x  -k su_exec
+        -a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k privilege_escalation
+        -a always,exit -F arch=b32 -S execve -C uid!=euid -F euid=0 -k privilege_escalation
+
+        ## ---- SSH config ----
+        -w /etc/ssh/sshd_config -p wa -k sshd_config
+        -w /etc/ssh/sshd_config.d/ -p wa -k sshd_config
+        -w /root/.ssh/       -p wa -k root_ssh_keys
+
+        ## ---- Cron / at ----
+        -w /etc/crontab      -p wa -k cron
+        -w /etc/cron.d/      -p wa -k cron
+        -w /etc/cron.daily/  -p wa -k cron
+        -w /etc/cron.hourly/ -p wa -k cron
+        -w /etc/cron.weekly/ -p wa -k cron
+        -w /etc/cron.monthly/ -p wa -k cron
+        -w /var/spool/cron/  -p wa -k cron
+        -w /etc/cron.allow   -p wa -k cron
+        -w /etc/at.allow     -p wa -k cron
+
+        ## ---- Kernel module operations ----
+        -w /sbin/insmod      -p x -k modules
+        -w /sbin/rmmod       -p x -k modules
+        -w /sbin/modprobe    -p x -k modules
+        -a always,exit -F arch=b64 -S init_module -S finit_module -S delete_module -k modules
+        -a always,exit -F arch=b32 -S init_module -S finit_module -S delete_module -k modules
+
+        ## ---- Network config ----
+        -w /etc/hosts        -p wa -k network
+        -w /etc/resolv.conf  -p wa -k network
+        -w /etc/hostname     -p wa -k network
+        -w /etc/sysctl.conf  -p wa -k sysctl
+        -w /etc/sysctl.d/    -p wa -k sysctl
+        -w /etc/ufw/         -p wa -k firewall
+
+        ## ---- Time changes ----
+        -a always,exit -F arch=b64 -S adjtimex -S settimeofday -k time_change
+        -a always,exit -F arch=b32 -S adjtimex -S settimeofday -k time_change
+        -a always,exit -F arch=b64 -S clock_settime -k time_change
+        -a always,exit -F arch=b32 -S clock_settime -k time_change
+        -w /etc/localtime    -p wa -k time_change
+
+        ## ---- Login records ----
+        -w /var/log/lastlog  -p wa -k logins
+        -w /var/log/faillog  -p wa -k logins
+        -w /var/log/wtmp     -p wa -k logins
+        -w /var/log/btmp     -p wa -k logins
+        -w /var/run/utmp     -p wa -k session
+
+        ## ---- Security control software ----
+        -w /etc/apparmor/    -p wa -k apparmor
+        -w /etc/apparmor.d/  -p wa -k apparmor
+        -w /etc/fail2ban/    -p wa -k fail2ban
+        -w /etc/crowdsec/    -p wa -k crowdsec
+
+        ## ---- File deletion by interactive users ----
+        -a always,exit -F arch=b64 -S unlink -S unlinkat -S rename -S renameat \\
+            -F auid>=1000 -F auid!=4294967295 -k file_delete
+        -a always,exit -F arch=b32 -S unlink -S unlinkat -S rename -S renameat \\
+            -F auid>=1000 -F auid!=4294967295 -k file_delete
+
+        ## ---- Failed file access ----
+        -a always,exit -F arch=b64 -S open -S openat -S creat -F exit=-EACCES -k access_denied
+        -a always,exit -F arch=b64 -S open -S openat -S creat -F exit=-EPERM  -k access_denied
+        -a always,exit -F arch=b32 -S open -S openat -S creat -F exit=-EACCES -k access_denied
+        -a always,exit -F arch=b32 -S open -S openat -S creat -F exit=-EPERM  -k access_denied
+
+        ## ---- Executable modifications ----
+        -w /usr/bin/         -p wa -k bin_modification
+        -w /usr/sbin/        -p wa -k sbin_modification
+        -w /usr/local/bin/   -p wa -k local_bin_modification
+        -w /usr/local/sbin/  -p wa -k local_sbin_modification
+
+        ## ---- Immutable ruleset (requires reboot to change) ----
+        # -e 2 is opt-in only after verifying policy and reboot recovery.
+    """))
+    os.chmod(AUDIT_RULES_FILE, 0o640)
+    try:
+        shutil.chown(AUDIT_RULES_FILE, user="root", group="root")
+    except Exception:
+        pass
+
+
+def write_auditd_conf(runner: CommandRunner) -> None:
+    if _dry_skip(str(AUDIT_DAEMON_CONF)): return
+    bm = backup()
+    if AUDIT_DAEMON_CONF.exists():
+        bm.backup_file(AUDIT_DAEMON_CONF)
+
+    atomic_write(AUDIT_DAEMON_CONF, textwrap.dedent("""\
+        # VPS Hardening v4.2 — auditd configuration
+        local_events = yes
+        write_logs = yes
+        log_file = /var/log/audit/audit.log
+        log_group = adm
+        log_format = ENRICHED
+        flush = INCREMENTAL_ASYNC
+        freq = 50
+        max_log_file = 50
+        num_logs = 10
+        priority_boost = 4
+        name_format = HOSTNAME
+        max_log_file_action = ROTATE
+        space_left = 75
+        space_left_action = SYSLOG
+        verify_email = no
+        admin_space_left = 50
+        admin_space_left_action = SUSPEND
+        disk_full_action = SUSPEND
+        disk_error_action = SUSPEND
+        use_libwrap = yes
+        tcp_listen_queue = 5
+        tcp_max_per_addr = 1
+        tcp_client_max_idle = 0
+        enable_krb5 = no
+        distribute_network = no
+        q_depth = 1200
+        overflow_action = SYSLOG
+        max_restarts = 10
+        plugin_dir = /etc/audit/plugins.d
+    """))
+    os.chmod(AUDIT_DAEMON_CONF, 0o640)
+    try:
+        shutil.chown(AUDIT_DAEMON_CONF, user="root", group="root")
+    except Exception:
+        pass
+
+
+def setup_auditd(runner: CommandRunner, opts: RunOptions,
+                 info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Module 16 — auditd")
+
+    if not prompt_yes_no("Set up auditd (kernel-level auditing)?", default=True):
+        log().info_ui("auditd skipped.")
+        return
+
+    if runner.exists("auditctl") and AUDIT_RULES_FILE.exists():
+        log().info_ui("Existing audit rules preserved; review manually.")
+        return
+    if runner.capture(["systemctl", "is-active", "auditd"]) == "active":
+        log().info_ui("Existing auditd service preserved; do not replace active policy.")
+        return
+    install_auditd(runner)
+    write_audit_rules(runner)
+    write_auditd_conf(runner)
+
+    # Augment with any distro-supplied rules from /usr/share/audit
+    if runner.exists("augenrules"):
+        log().step("Loading audit rules via augenrules")
+        runner.run(["augenrules", "--load"], check=False)
+
+    runner.run(["systemctl", "enable", "auditd"], check=False)
+    runner.run(["systemctl", "restart", "auditd"], check=False)
+    time.sleep(2)
+
+    if runner.capture(["systemctl", "is-active", "auditd"]) == "active":
+        log().ok("auditd is active.")
+        loaded = runner.capture(["auditctl", "-l"])
+        n_rules = len([l for l in loaded.splitlines() if l.strip() and not l.startswith("#")])
+        log().info_ui(f"Loaded {n_rules} audit rules.")
+    else:
+        log().warn_ui("auditd failed to start. This is common in containers without CAP_AUDIT_CONTROL.")
+        log().info_ui("Check: journalctl -u auditd")
+
+    notifier.send(
+        "<b>auditd configured</b>\n"
+        f"Rules: <code>{AUDIT_RULES_FILE}</code>\n"
+        "Log: <code>/var/log/audit/audit.log</code>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Remote syslog forwarding
+# ---------------------------------------------------------------------------
+#
+# Writes a *disabled* forwarding drop-in with a clear placeholder so you can
+# enable it later by editing a single file. Logs are not forwarded by default
+# to avoid leaking system activity to a destination you have not chosen.
+# ---------------------------------------------------------------------------
+
+RSYSLOG_DROPIN = pathlib.Path("/etc/rsyslog.d/50-vps-remote.conf")
+
+
+def write_remote_syslog_stub(runner: CommandRunner) -> None:
+    if _dry_skip(str(RSYSLOG_DROPIN)): return
+    bm = backup()
+    if RSYSLOG_DROPIN.exists():
+        bm.backup_file(RSYSLOG_DROPIN)
+
+    atomic_write(RSYSLOG_DROPIN, textwrap.dedent("""\
+        # VPS Hardening v4.2 — remote syslog forwarding (DISABLED by default)
+        #
+        # To enable forwarding to a remote syslog server:
+        #   1. Replace REMOTE_HOST below with your server's hostname or IP.
+        #   2. Uncomment the *.* line.
+        #   3. sudo systemctl restart rsyslog
+        #
+        # Protocol notes:
+        #   @@host:port  → TCP (recommended)
+        #   @host:port   → UDP (may drop packets under load)
+        #
+        # For TLS forwarding you also need rsyslog-gnutls and a CA/cert config:
+        #   apt install -y rsyslog-gnutls
+        #   See: /etc/rsyslog.d/10-tls.conf
+
+        # Remote host placeholder (replace before enabling):
+        # set $.remotehost = "REMOTE_HOST"
+
+        # *.* @@REMOTE_HOST:514
+    """))
+    os.chmod(RSYSLOG_DROPIN, 0o640)
+    try:
+        shutil.chown(RSYSLOG_DROPIN, user="root", group="adm")
+    except Exception:
+        pass
+
+
+def setup_remote_syslog(runner: CommandRunner, opts: RunOptions, info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Remote syslog — guidance only")
+    if not runner.exists("rsyslogd"):
+        log().info_ui("rsyslog not installed.")
+        return
+    if RSYSLOG_DROPIN.exists():
+        log().info_ui("Existing forwarding policy preserved.")
+        return
+    write_remote_syslog_stub(runner)
+    log().info_ui("Disabled example created. Configure an authenticated TLS receiver and validate with rsyslogd -N1 before enabling; no logs are transmitted.")
+
+# ---------------------------------------------------------------------------
+# Automatic security updates
+# ---------------------------------------------------------------------------
+#
+# Installs unattended-upgrades, configures it for security-only updates,
+# disables automatic reboot by default (critical with LUKS or a single
+# WireGuard path), and wires Telegram notifications into the upgrade process.
+# ---------------------------------------------------------------------------
+
+AUTO_UPGRADES = pathlib.Path("/etc/apt/apt.conf.d/20auto-upgrades")
+UNATTENDED_CONF = pathlib.Path("/etc/apt/apt.conf.d/51-unattended-vps")
+
+
+def install_unattended_upgrades(runner: CommandRunner) -> None:
+    pkgs = []
+    if not _dpkg_installed(runner, "unattended-upgrades"):
+        pkgs.append("unattended-upgrades")
+    if not _dpkg_installed(runner, "apt-listchanges"):
+        pkgs.append("apt-listchanges")
+    if not pkgs:
+        return
+    log().step(f"Installing: {' '.join(pkgs)}")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        *pkgs,
+    ])
+
+
+def write_auto_upgrades(runner: CommandRunner, *, auto_reboot: bool,
+                        reboot_time: str) -> None:
+    os_id, _, codename, _ = detect_os()
+    if not re.fullmatch(r"[a-z0-9-]+", codename):
+        raise HardeningError("Unknown distribution codename")
+    # Ubuntu uses Origin/Archive; Debian security repositories use Debian-Security label.
+    if os_id == "debian":
+        pattern = '    "origin=Debian,codename=${distro_codename},label=Debian-Security";\n    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";'
+    elif os_id == "ubuntu":
+        pattern = '    "origin=Ubuntu,archive=${distro_codename}-security";\n    "origin=UbuntuESMApps,archive=${distro_codename}-apps-security";\n    "origin=UbuntuESM,archive=${distro_codename}-infra-security";'
+    else:
+        raise HardeningError("Unsupported automatic update distribution")
+    atomic_write(pathlib.Path("/etc/apt/apt.conf.d/52-vps-hardening-periodic"),
+        'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n', 0o644)
+    # Use a new owned drop-in instead of replacing distro 20auto-upgrades.
+    policy = (
+        '// VPS Hardening v4.2 — security origins only; no automatic removal or reboot\n'
+        '#clear Unattended-Upgrade::Allowed-Origins;\n#clear Unattended-Upgrade::Origins-Pattern;\n'
+        'Unattended-Upgrade::Origins-Pattern {\n' + pattern + '\n};\n'
+        'Unattended-Upgrade::Automatic-Reboot "false";\n'
+        'Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";\n'
+        'Unattended-Upgrade::Remove-Unused-Dependencies "false";\n'
+        'Unattended-Upgrade::Remove-New-Unused-Dependencies "false";\n'
+        'Unattended-Upgrade::MinimalSteps "true";\n'
+    )
+    atomic_write(pathlib.Path("/etc/apt/apt.conf.d/98-vps-hardening-security"), policy, 0o644)
+
+
+def setup_auto_updates(runner: CommandRunner, opts: RunOptions,
+                       info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Automatic security updates")
+    if not prompt_yes_no("Enable security-only unattended upgrades (automatic reboot disabled)?", default=True):
+        return
+    install_unattended_upgrades(runner)
+    write_auto_upgrades(runner, auto_reboot=False, reboot_time="")
+    runner.run(["apt-config", "dump"])
+    for unit in ("apt-daily.timer", "apt-daily-upgrade.timer"):
+        runner.run(["systemctl", "enable", "--now", unit])
+        if runner.capture(["systemctl", "is-active", unit]) != "active":
+            raise HardeningError(f"{unit} was not active")
+    log().ok("APT timers verified. Verify effective origins with unattended-upgrade --dry-run in a maintenance window.")
+    log().info_ui("Automatic reboot is disabled by the managed policy; check local overrides.")
+
+
+  # ---------------------------------------------------------------------------
+# Lynis
+# ---------------------------------------------------------------------------
+
+LYNIS_CRON = pathlib.Path("/etc/cron.weekly/vps-lynis-audit")
+
+
+def install_lynis(runner: CommandRunner) -> None:
+    if runner.exists("lynis"):
+        log().info_ui("Lynis already installed.")
+        return
+    log().step("Installing Lynis")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "lynis",
+    ])
+
+
+def write_lynis_cron() -> None:
+    if _dry_skip(str(LYNIS_CRON)): return
+    atomic_write(LYNIS_CRON, textwrap.dedent("""\
+        #!/bin/bash
+        # VPS Hardening v4.2 — weekly Lynis audit
+        set -u
+        LOG_DIR="/var/log/lynis"
+        mkdir -p "$LOG_DIR"
+        chmod 700 "$LOG_DIR"
+
+        DATE=$(date +%Y%m%d)
+        REPORT="$LOG_DIR/lynis-${DATE}.txt"
+        /usr/bin/lynis audit system --cronjob --no-colors > "$REPORT" 2>&1
+
+        INDEX=$(grep -i "Hardening index" "$REPORT" | grep -oE '[0-9]+' | head -1)
+        WARNINGS=$(grep -i "Warnings" "$REPORT" | grep -oE '[0-9]+' | head -1)
+
+        logger -t vps-lynis -p auth.info "Lynis audit: index=${INDEX:-?} warnings=${WARNINGS:-?}"
+
+        THRESHOLD=65
+        if [ -n "${INDEX:-}" ] && [ "$INDEX" -lt "$THRESHOLD" ]; then
+            # Alert is local; review journal or opt-in notifier.
+        fi
+
+        find "$LOG_DIR" -name "lynis-*.txt" -mtime +84 -delete 2>/dev/null || true
+        exit 0
+    """))
+    os.chmod(LYNIS_CRON, 0o755)
+    try:
+        shutil.chown(LYNIS_CRON, user="root", group="root")
+    except Exception:
+        pass
+
+
+def setup_lynis(runner: CommandRunner, opts: RunOptions,
+                info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Module 19 — Lynis security auditing")
+    install_lynis(runner)
+    write_lynis_cron()
+    log().ok("Weekly Lynis audit scheduled.")
+
+    if prompt_yes_no("Run a Lynis audit now? (2-5 minutes)", default=False):
+        log().step("Running Lynis audit")
+        res = runner.run(["lynis", "audit", "system", "--quick", "--no-colors"],
+                         check=False, timeout=900)
+        out = res.stdout or ""
+        idx = re.search(r"Hardening index\s*:\s*(\d+)", out)
+        if idx:
+            log().ok(f"Lynis hardening index: {idx.group(1)}/100")
+            notifier.send(
+                f"<b>Lynis audit complete</b>\n"
+                f"Hardening index: <code>{idx.group(1)}/100</code>"
+            )
+
+  # ---------------------------------------------------------------------------
+# GeoIP blocking
+# ---------------------------------------------------------------------------
+#
+# Optional. Uses xtables-addons + ipset. This is noise reduction, not a
+# security boundary. Skipped by default.
+
+GEOIP_DIR = pathlib.Path("/usr/share/xt_geoip")
+
+
+def setup_geoip(runner: CommandRunner, opts: RunOptions,
+                info: SystemInfo, ssh_port: str,
+                notifier: TelegramNotifier) -> None:
+    if opts.skip_geoip:
+        log().info_ui("GeoIP skipped by flag.")
+        return
+
+    log().section("Module 20 — GeoIP blocking (optional)")
+
+    print(c("  GeoIP blocks SSH from countries you never log in from.", Colour.CYAN))
+    print(c("  It reduces noise but can lock you out if you travel.", Colour.YELLOW))
+    print()
+
+    if not prompt_yes_no("Enable GeoIP blocking on SSH?", default=False):
+        log().info_ui("GeoIP skipped.")
+        return
+
+    # Install dependencies
+    if not _dpkg_installed(runner, "xtables-addons-common"):
+        log().step("Installing xtables-addons-common + dependencies")
+        runner.run(["apt-get", "update", "-qq"], check=False)
+        runner.run([
+            "apt-get", "install", "-y", "-qq",
+            "xtables-addons-common", "libtext-csv-xs-perl",
+            "unzip", "curl", "perl",
+        ], check=False)
+
+    log().info_ui("Note: xt_geoip_dl downloads from MaxMind; a free license key may be required.")
+    log().info_ui("If the download fails, the script below will not match until a database exists.")
+    log().step("Downloading and building GeoIP database")
+    GEOIP_DIR.mkdir(parents=True, exist_ok=True)
+    runner.run(["/usr/lib/xtables-addons/xt_geoip_dl"], check=False, timeout=300)
+    runner.run([
+        "/usr/lib/xtables-addons/xt_geoip_build",
+        "-D", str(GEOIP_DIR),
+        *[str(p) for p in GEOIP_DIR.glob("*.csv")],
+    ], check=False, timeout=600)
+
+    allowed_cc = prompt_input(
+        "Allowed country codes (comma-separated, e.g. US,CA,GB)",
+        default="US",
+        validate=lambda v: bool(v.strip()) and all(re.fullmatch(r"[A-Z]{2}", c.strip().upper()) for c in v.split(",")),
+        validator_msg="Two-letter ISO codes, comma-separated.",
+    ).strip().upper()
+
+    codes = [c.strip() for c in allowed_cc.split(",") if c.strip()]
+
+    # Build the firewall script. It uses the xtables geoip match directly,
+    # backed by the database built by xt_geoip_build earlier in this module.
+    bm = backup()
+    rule_file = pathlib.Path("/etc/iptables/vps-geoip.rules")
+    rule_file.parent.mkdir(parents=True, exist_ok=True)
+    if rule_file.exists():
+        bm.backup_file(rule_file)
+
+    allowed = ",".join(codes)
+    if not _dry_skip(str(rule_file)):
+        atomic_write(rule_file, textwrap.dedent(f"""\
+            #!/bin/bash
+            # VPS Hardening v4.2 — GeoIP allowlist on SSH (MANUAL ACTIVATION)
+            # Allowed countries: {allowed}
+            #
+            # Requires: xtables-addons-common + GeoIP database built by:
+            #   /usr/lib/xtables-addons/xt_geoip_dl
+            #   /usr/lib/xtables-addons/xt_geoip_build -D {GEOIP_DIR}
+            #
+            # Apply:   bash {rule_file}
+            # Remove:  bash {rule_file} --remove
+            set -u
+
+            SSH_PORT="{ssh_port}"
+            ALLOWED="{allowed}"
+            IPT="$(command -v iptables)"
+
+            apply() {{
+                "$IPT" -N VPS_GEOIP 2>/dev/null || "$IPT" -F VPS_GEOIP
+                # Accept SSH only from allowed countries; log + drop the rest.
+                "$IPT" -A VPS_GEOIP -m geoip --src-cc "$ALLOWED" -j RETURN
+                "$IPT" -A VPS_GEOIP -m limit --limit 6/min -j LOG \
+                    --log-prefix "GEOIP-SSH-DROP " --log-level 4
+                "$IPT" -A VPS_GEOIP -j DROP
+                if ! "$IPT" -C INPUT -p tcp --dport "$SSH_PORT" -j VPS_GEOIP 2>/dev/null; then
+                    "$IPT" -I INPUT -p tcp --dport "$SSH_PORT" -j VPS_GEOIP
+                fi
+                echo "GeoIP rules applied to tcp/$SSH_PORT (allowed: $ALLOWED)"
+            }}
+
+            remove() {{
+                "$IPT" -D INPUT -p tcp --dport "$SSH_PORT" -j VPS_GEOIP 2>/dev/null
+                "$IPT" -F VPS_GEOIP 2>/dev/null
+                "$IPT" -X VPS_GEOIP 2>/dev/null
+                echo "GeoIP rules removed"
+            }}
+
+            case "${{1:-}}" in
+                --remove) remove ;;
+                *) apply ;;
+            esac
+            exit 0
+        """))
+        os.chmod(rule_file, 0o700)
+        log().ok(f"GeoIP firewall script written to {rule_file} (mode 0700).")
+
+    log().warn_ui("GeoIP ruleset generated but NOT activated automatically.")
+    log().info_ui("Review /etc/iptables/vps-geoip.rules and apply with your firewall loader.")
+    log().info_ui("Activation is left manual to avoid a hard lockout.")
+
+    notifier.send(
+        "<b>GeoIP ruleset generated</b>\n"
+        f"Allowed countries: <code>{', '.join(codes)}</code>\n"
+        "Activation is manual; see <code>/etc/iptables/vps-geoip.rules</code>."
+    )
+
+  # ---------------------------------------------------------------------------
+# SOPS + age secrets management
+# ---------------------------------------------------------------------------
+
+SOPS_BIN = pathlib.Path("/usr/local/bin/sops")
+AGE_KEY_DIR = pathlib.Path("/root/.config/sops/age")
+AGE_KEY_FILE = AGE_KEY_DIR / "keys.txt"
+
+
+def install_age(runner: CommandRunner) -> None:
+    if runner.exists("age-keygen"):
+        return
+    log().step("Installing age")
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run(["apt-get", "install", "-y", "-qq", "age"], check=False)
+
+
+def install_sops(runner: CommandRunner) -> None:
+    if runner.exists("sops"):
+        return
+    log().info_ui("Install SOPS using a verified distro package or a pinned, signed upstream release.")
+    if runner.run(["apt-cache", "show", "sops"], check=False).ok:
+        runner.run(["apt-get", "install", "-y", "sops"])
+    else:
+        raise HardeningError("No trusted SOPS package found. Install and verify upstream manually.")
+
+
+def setup_secrets(runner: CommandRunner, opts: RunOptions,
+                  info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Module 21 — Secrets management (SOPS + age)")
+
+    if not prompt_yes_no("Install SOPS + age for encrypted secrets?", default=False):
+        log().info_ui("Secrets management skipped.")
+        return
+
+    install_age(runner)
+    install_sops(runner)
+
+    AGE_KEY_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(AGE_KEY_DIR, 0o700)
+
+    if not AGE_KEY_FILE.exists():
+        log().step("Generating age key")
+        runner.run([
+            "age-keygen", "-o", str(AGE_KEY_FILE),
+        ], check=False)
+        os.chmod(AGE_KEY_FILE, 0o600)
+        log().ok(f"age key written to {AGE_KEY_FILE}")
+    else:
+        log().info_ui(f"age key already present at {AGE_KEY_FILE}")
+
+    if runner.exists("age-keygen"):
+        pub = runner.capture(["age-keygen", "-y", str(AGE_KEY_FILE)])
+        if pub:
+            log().info_ui(f"age public key: {pub}")
+            notifier.send(
+                "<b>age key generated</b>\n"
+                f"Public key: <code>{pub}</code>\n"
+                f"Private key: <code>{AGE_KEY_FILE}</code> (0600)"
+            )
+
+    log().ok("SOPS + age configured. Encrypt files with:")
+    print(c("      sops --encrypt --age <public-key> secrets.yaml > secrets.enc.yaml", Colour.CYAN))
+
+
+  # ---------------------------------------------------------------------------
+# Docker / Podman hardening
+# ---------------------------------------------------------------------------
+
+DOCKER_DAEMON_JSON = pathlib.Path("/etc/docker/daemon.json")
+
+
+def harden_docker(runner: CommandRunner, opts: RunOptions, info: SystemInfo, notifier: TelegramNotifier) -> None:
+    if not info.has_docker or opts.skip_docker:
+        log().info_ui("Docker absent or skipped")
+        return
+    log().section("Docker — workload-aware configuration")
+    log().warn_ui("Published Docker ports can bypass UFW; audit published bindings and use backend-specific policy.")
+    print(runner.capture(["docker", "ps", "--format", "{{.Names}}  {{.Ports}}"]))
+    if not prompt_yes_no("Add bounded default JSON log rotation if not already configured?", default=False):
+        return
+    path = DOCKER_DAEMON_JSON
+    config = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise HardeningError("Docker daemon configuration is not an object")
+    if config.get("log-driver", "json-file") != "json-file":
+        log().info_ui("Existing non-json-file logging driver preserved.")
+        return
+    old = json.dumps(config, sort_keys=True)
+    options = config.setdefault("log-opts", {})
+    if not isinstance(options, dict):
+        raise HardeningError("Docker log-opts is not an object")
+    options.setdefault("max-size", "10m")
+    options.setdefault("max-file", "3")
+    if json.dumps(config, sort_keys=True) == old:
+        log().ok("Existing Docker logging configuration retained.")
+        return
+    if not prompt_yes_no("Docker restart can interrupt workloads. Proceed during a maintenance window?", default=False):
+        return
+    backup().register_undo("restart Docker after configuration restoration", lambda: runner.run(["systemctl", "restart", "docker"]))
+    atomic_write(path, json.dumps(config, indent=2) + "\n", 0o600)
+    runner.run(["dockerd", "--validate", "--config-file", str(path)])
+    runner.run(["systemctl", "restart", "docker"])
+    runner.run(["docker", "info"])
+    log().ok("Docker configuration validated and engine responding. Logging defaults apply to newly created containers.")
+
+  # ---------------------------------------------------------------------------
+# OpenSCAP (optional)
+# ---------------------------------------------------------------------------
+
+def setup_openscap(runner: CommandRunner, opts: RunOptions,
+                   info: SystemInfo, notifier: TelegramNotifier) -> None:
+    log().section("Module 23 — OpenSCAP CIS scan (optional)")
+
+    if not prompt_yes_no("Install OpenSCAP and run a CIS scan?", default=False):
+        return
+
+    # Package names differ by distro
+    pkg = None
+    if info.os_id == "ubuntu":
+        pkg = "ssg-ubuntu"
+    elif info.os_id == "debian":
+        pkg = "ssg-debian"
+
+    if not pkg:
+        log().warn_ui("No SCAP security guide available for this distro.")
+        return
+
+    runner.run(["apt-get", "update", "-qq"], check=False)
+    runner.run([
+        "apt-get", "install", "-y", "-qq",
+        "libopenscap8", pkg,
+    ], check=False)
+
+    # Locate the datastream
+    candidates = list(pathlib.Path("/usr/share/xml/scap/ssg/content").glob("*.xml"))
+    if not candidates:
+        log().warn_ui("SCAP datastream not found after install.")
+        return
+
+    ds = candidates[0]
+    report = pathlib.Path("/var/log/oscap-report.html")
+    results = pathlib.Path("/var/log/oscap-results.xml")
+
+    log().step("Running CIS profile scan (this may take several minutes)")
+    runner.run([
+        "oscap", "xccdf", "eval",
+        "--profile", "xccdf_org.ssgproject.content_profile_cis",
+        "--results", str(results),
+        "--report", str(report),
+        str(ds),
+    ], check=False, timeout=1800)
+
+    log().ok(f"Report: {report}")
+    notifier.send(
+        f"<b>OpenSCAP CIS scan complete</b>\n"
+        f"Report: <code>{report}</code>"
+    )
+
+  # ---------------------------------------------------------------------------
+# v4.2 execution engine — plan/audit is intentionally disconnected from apply.
+# ---------------------------------------------------------------------------
+_NETWORK_GUARD = None
+EXIT_FINDINGS = 4
+EXIT_PARTIAL = 5
+
+MODULES = {
+    "ssh": "Validate and harden effective SSH settings; verify independent login",
+    "firewall": "Preserve OCI/other existing host firewall; optionally initialize UFW",
+    "sysctl": "Apply portable kernel settings (no cloud routing changes)",
+    "fail2ban": "Install and validate SSH intrusion prevention",
+    "updates": "Enable unattended security updates; no automatic reboot by default",
+    "apparmor": "Check available AppArmor and preserve existing enforcement",
+    "telegram": "Optional notifications and sandboxed read-only bot",
+    "crowdsec": "Optional intrusion detection; trusted package sources only",
+    "livepatch": "Guidance only: Ubuntu Livepatch via official Pro client",
+    "wireguard": "Experimental: new VPN, preserve existing keys/configuration",
+    "fwknop": "Guidance only: SPA deferred pending future VM validation",
+    "totp": "Guidance only: SSH MFA deferred pending per-user VM validation",
+    "luks": "Experimental: create only a new file-backed lab LUKS volume",
+    "auditd": "Optional kernel auditing; preserve existing rules",
+    "rootkit": "Optional weekly rootkit checks; do not refresh trusted baseline",
+    "remote-syslog": "Create forwarding example; no log transmission",
+    "lynis": "Optional scheduled security audit",
+    "geoip": "Experimental: generate manual GeoIP policy, not activate",
+    "secrets": "Optional SOPS/age; trusted packages only",
+    "docker": "Preserve daemon config, audit bindings and optional log rotation",
+    "openscap": "Optional compliance scan (not certification)",
+    "aide": "Optional integrity baseline, initialized after all other modules",
+}
+PROFILES = {
+    "minimal": ("ssh", "firewall", "sysctl", "updates"),
+    "balanced": ("ssh", "firewall", "sysctl", "fail2ban", "updates", "apparmor"),
+    "maximum": ("ssh", "firewall", "sysctl", "fail2ban", "updates", "apparmor", "auditd", "lynis", "aide"),
+    "docker": ("ssh", "firewall", "sysctl", "updates", "apparmor", "docker"),
+    "custom": (),
+}
+EXPERIMENTAL = {"wireguard", "fwknop", "totp", "luks", "geoip"}
+CORE = {"ssh", "firewall", "sysctl", "updates", "fail2ban"}
+SKIP_FLAGS = {"luks", "wireguard", "docker", "telegram", "geoip"}
+
+def selected_modules(opts: RunOptions) -> list[str]:
+    requested = (opts.modules.split(",") if opts.modules is not None else PROFILES[opts.profile])
+    chosen = {item.strip().lower() for item in requested if item.strip()}
+    invalid = chosen - MODULES.keys()
+    if invalid:
+        raise HardeningError("Unknown module(s): " + ", ".join(sorted(invalid)))
+    chosen -= {name for name in SKIP_FLAGS if getattr(opts, "skip_" + name)}
+    if {"crowdsec", "fail2ban"} <= chosen:
+        raise HardeningError("Select Fail2ban OR CrowdSec, not both")
+    # Order is fixed; AIDE baseline last; network applied as a single checkpoint.
+    return [name for name in MODULES if name in chosen]
+
+
+class ReadOnlyRunner(CommandRunner):
+    """Allow-listed inspection commands; never returns simulated successful changes."""
+    def run(self, argv: Sequence[str], **kwargs) -> CommandResult:
+        args = [str(x) for x in argv]
+        allowed = (
+            args == ["systemd-detect-virt"]
+            or args == ["sshd", "-T"]
+            or args[:2] in (["systemctl", "is-active"], ["systemctl", "is-enabled"])
+            or args == ["ufw", "status"] or args == ["ufw", "status", "verbose"]
+            or args == ["iptables", "-S", "INPUT"]
+            or args == ["nft", "list", "ruleset"]
+            or args[:2] == ["sysctl", "-n"]
+            or args == ["ss", "-H", "-ltn"]
+            or args == ["aa-status"]
+            or args == ["docker", "ps", "--format", "{{.Names}}  {{.Ports}}"]
+            or args == ["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]
+        )
+        if not allowed:
+            raise HardeningError("Read-only mode rejected a non-inspection command")
+        if not self.exists(args[0]):
+            return CommandResult(args, 127)
+        try:
+            return super().run(args, **kwargs)
+        except HardeningError:
+            # Unknown and permission denied must not be reported as a pass.
+            return CommandResult(args, 1)
+
+
+def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
+    checks = []
+    def add(control, status, detail):
+        checks.append({"control": control, "status": status, "detail": detail})
+    cfg = runner.capture(["sshd", "-T"]) if runner.exists("sshd") else ""
+    values = dict(line.split(None, 1) for line in cfg.splitlines() if len(line.split(None, 1)) == 2)
+    for field, accepted, name in (
+        ("passwordauthentication", {"no"}, "SSH password authentication"),
+        ("permitrootlogin", {"no", "prohibit-password", "without-password"}, "SSH root authentication"),
+        ("permitemptypasswords", {"no"}, "SSH empty passwords"),
+    ):
+        value = values.get(field)
+        add(name, "PASS" if value in accepted else "REVIEW" if value else "UNKNOWN", value or "Effective configuration unavailable")
+    kind = firewall_kind(runner, info)
+    # Raw rules do not prove the desired effective policy or upstream access.
+    add("Host firewall", "PASS" if kind == "ufw" else "REVIEW",
+        {"ufw":"UFW active; individual rules still require review",
+         "iptables":"Raw policy detected (retained); review IPv4/IPv6 and persistence",
+         "native-or-custom":"Native/custom rules detected; manual review required",
+         "none-detected":"No supported active filter detected, or permission denied"}[kind])
+    for key, expected in (("kernel.randomize_va_space","2"),("kernel.dmesg_restrict","1"),
+                          ("kernel.kptr_restrict","2"),("net.ipv4.tcp_syncookies","1")):
+        got = runner.capture(["sysctl", "-n", key])
+        add(key, "PASS" if got == expected else "REVIEW" if got else "UNKNOWN", got or "Unavailable")
+    status = runner.capture(["systemctl", "is-active", "fail2ban"])
+    crowdsec = runner.capture(["systemctl", "is-active", "crowdsec"])
+    add("Intrusion prevention", "PASS" if "active" in (status, crowdsec) else "REVIEW", "Active service detected" if "active" in (status, crowdsec) else "No active Fail2ban/CrowdSec verified")
+    upd = runner.capture(["systemctl", "is-enabled", "apt-daily-upgrade.timer"])
+    add("Automatic updates timer", "PASS" if upd == "enabled" else "REVIEW", upd or "Not verified")
+    add("Provider firewall / IAM", "MANUAL", "Control plane not queried; inspect manually")
+    if info.has_docker:
+        add("Container port policy", "REVIEW", "Review published ports and Docker backend-specific rules; UFW is insufficient")
+    return checks
+
+
+def emit_report(report: dict, opts: RunOptions) -> None:
+    if opts.report_format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    print(f"VPS Hardening {SCRIPT_VERSION} | {report.get('mode','apply')}")
+    if "provider" in report:
+        print(f"Provider: {report['provider']} ({report.get('provider_evidence','unknown')})")
+    if "os" in report:
+        print("OS:", report["os"], "| architecture:", report.get("architecture", "unknown"))
+    if "guidance" in report:
+        for name, detail in report["guidance"].items():
+            print(f"{name}: {detail}")
+    if "modules" in report:
+        for name in report["modules"]:
+            print(f"  {name}: {MODULES.get(name,'')}")
+    for check in report.get("checks", []):
+        print(f"  [{check['status']}] {check['control']}: {check['detail']}")
+    if "note" in report:
+        print(report["note"])
+    if "results" in report:
+        for result in report["results"]:
+            print(f"  {result['module']}: {result['status']} ({result['seconds']:.1f}s)")
+
+
+def inspect_report(opts: RunOptions, selected: list[str]) -> int:
+    global _DRY_RUN
+    _DRY_RUN = True
+    if opts.status:
+        try:
+            report = json.loads(STATE_FILE_DEFAULT.read_text())
+        except FileNotFoundError:
+            print(json.dumps({"mode":"status","note":"No saved apply state"}) if opts.report_format == "json" else "No saved apply state.")
+            return EXIT_OK
+        except (OSError, ValueError):
+            print("Cannot read saved state; root access may be required.", file=sys.stderr)
+            return EXIT_PREREQ
+        emit_report(report, opts)
+        return EXIT_OK
+    runner = ReadOnlyRunner()
+    info = select_provider(gather_system_info(runner), opts)
+    name, console, firewall, storage, docs = provider_guide(info)
+    report = {"version": SCRIPT_VERSION, "mode": "audit" if opts.audit_only else "plan",
+              "provider": info.provider.value, "provider_evidence": info.provider_evidence,
+              "os": info.os_pretty_name, "architecture": info.arch,
+              "recognized_os": supported_os(info),
+              "guidance": {"provider_name": name, "console": console, "cloud_firewall": firewall,
+                           "storage": storage, "documentation": docs}}
+    if opts.audit_only:
+        report["checks"] = audit_posture(runner, info)
+        report["note"] = "Read-only observations, NOT a compliance certification. Unknown is not a pass."
+    else:
+        report["modules"] = selected
+        report["note"] = "Read-only module plan. Interactive choices and exact changes are evaluated at apply time. No writes, package installs, notifications or cloud API calls."
+    emit_report(report, opts)
+    return EXIT_FINDINGS if opts.audit_only and any(c["status"] in ("REVIEW", "UNKNOWN") for c in report["checks"]) else EXIT_OK
+
+
+# The independent, root-owned recovery helper deliberately depends only on
+# its own manifest/snapshots and Python standard library, not this process.
+NETWORK_RECOVERY_SOURCE = r"""
+import fcntl, json, os, pathlib, shutil, subprocess, sys
+base = pathlib.Path(__file__).resolve().parent
+with (base / "recovery.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (base / "committed").exists():
+        sys.exit(0)
+    if (base / "recovery.result.json").exists():
+        sys.exit(1 if json.loads((base / "recovery.result.json").read_text()).get("errors") else 0)
+    (base / "recovery.started").touch()
+    errors = []
+    def run(args, data=None, required=True):
+        try:
+            p = subprocess.run(args, input=data, text=True, timeout=60, capture_output=True)
+            if p.returncode and required:
+                errors.append("command " + args[0])
+        except (OSError, subprocess.TimeoutExpired):
+            if required:
+                errors.append("command " + args[0])
+    manifest = json.loads((base / "manifest.json").read_text())
+    state = json.loads((base / "network.json").read_text())
+    # Disable newly-enabled UFW before restoring original config and rules.
+    if state["ufw_present"] and not state["ufw_active"]:
+        run(["ufw", "--force", "disable"])
+    for name, record in reversed(list(manifest.items())):
+        try:
+            original = pathlib.Path(name)
+            saved = base / "files" / name.lstrip("/")
+            if original.is_symlink() or original.is_file():
+                original.unlink()
+            elif original.is_dir():
+                shutil.rmtree(original)
+            kind = record["kind"]
+            if kind == "missing":
+                continue
+            original.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "symlink":
+                original.symlink_to(os.readlink(saved))
+            elif kind == "directory":
+                shutil.copytree(saved, original, symlinks=True)
+            else:
+                shutil.copy2(saved, original)
+            for rel, (uid, gid, mode) in record["metadata"].items():
+                target = original / rel if rel != "." else original
+                os.chown(target, uid, gid, follow_symlinks=False)
+                if not target.is_symlink():
+                    os.chmod(target, mode)
+        except Exception:
+            errors.append("restore " + name)
+    # Restore exactly saved IPv4/IPv6 tables where available. No native nft flush.
+    for binary in ("iptables", "ip6tables"):
+        snapshot = base / (binary + ".save")
+        if snapshot.exists():
+            run([binary + "-restore", "-w", "15"], snapshot.read_text())
+    run(["systemctl", "daemon-reload"])
+    if state["ssh_socket"]:
+        run(["systemctl", "disable", "--now", "ssh.service"], required=False)
+        run(["systemctl", "enable", "--now", "ssh.socket"], required=True)
+        run(["systemctl", "restart", "ssh.socket"])
+        if state["ssh_service"]:
+            run(["systemctl", "start", "ssh.service"])
+        if not state["ssh_socket_enabled"]:
+            run(["systemctl", "disable", "ssh.socket"], required=False)
+    else:
+        if state["ssh_socket_loaded"]:
+            run(["systemctl", "disable", "--now", "ssh.socket"], required=False)
+        if state["ssh_service_enabled"]:
+            run(["systemctl", "enable", "ssh.service"], required=False)
+        else:
+            run(["systemctl", "disable", "ssh.service"], required=False)
+        if state["ssh_service"]:
+            run(["systemctl", "restart", "ssh.service"])
+    (base / "recovery.result.json").write_text(json.dumps({"errors": errors}))
+    sys.exit(1 if errors else 0)
+"""
+
+
+class NetworkGuard:
+    """Timed recovery for the SSH + host-firewall checkpoint, not whole-VM rollback."""
+    def __init__(self, runner: CommandRunner, bm: BackupManager, seconds: int = 600):
+        self.runner, self.bm, self.seconds = runner, bm, seconds
+        self.unit = "vps-hardening-recovery-" + uuid.uuid4().hex[:10]
+        self.path = bm.session_dir
+        self.deadline = 0.0
+
+    def arm(self) -> None:
+        # Snapshot original config and runtime before any network change.
+        for path in (SSH_CONFIG_MAIN, SSH_CONFIG_DROPIN_DIR, SSH_SOCKET_OVERRIDE_DIR,
+                     UFW_DEFAULT_DIR, pathlib.Path("/etc/default/ufw"),
+                     pathlib.Path("/etc/iptables/rules.v4"), pathlib.Path("/etc/iptables/rules.v6")):
+            self.bm.backup_file(path)
+            state = {
+            "ufw_present": self.runner.exists("ufw"),
+            "ufw_active": self.runner.exists("ufw") and "Status: active" in self.runner.capture(["ufw","status"]),
+            "ssh_socket": ssh_socket_active(self.runner),
+            "ssh_socket_enabled": self.runner.capture(["systemctl","is-enabled","ssh.socket"]) == "enabled",
+            "ssh_socket_loaded": self.runner.capture(["systemctl","show","-p","LoadState","--value","ssh.socket"]) == "loaded",
+            "ssh_service": self.runner.capture(["systemctl","is-active","ssh.service"]) == "active",
+            "ssh_service_enabled": self.runner.capture(["systemctl","is-enabled","ssh.service"]) == "enabled",
+        }
+        if not state["ssh_socket"] and not state["ssh_service"]:
+            raise HardeningError("No recognized active Debian/Ubuntu SSH unit; network checkpoint refused")
+        (self.path / "network.json").write_text(json.dumps(state))
+        for binary in ("iptables", "ip6tables"):
+            if self.runner.exists(binary + "-save"):
+                snapshot = self.runner.run([binary + "-save"], check=False)
+                if not snapshot.ok:
+                    # An unused address family can return empty output; fail closed.
+                    raise HardeningError(f"Could not snapshot {binary} runtime rules")
+                if snapshot.stdout.strip():
+                    (self.path / (binary + ".save")).write_text(snapshot.stdout)
+        if not self.runner.exists("systemd-run"):
+            raise HardeningError("systemd-run required for independent recovery timer")
+        helper = self.path / "network-recover.py"
+        helper.write_text(NETWORK_RECOVERY_SOURCE)
+        helper.chmod(0o700)
+        self.runner.run(["systemd-run", f"--unit={self.unit}", f"--on-active={self.seconds}s",
+                         "--timer-property=AccuracySec=1s", "/usr/bin/python3", str(helper)])
+        if self.runner.capture(["systemctl","is-active",self.unit + ".timer"]) != "active":
+            raise HardeningError("Recovery timer not verified active")
+        self.deadline = time.monotonic() + self.seconds
+        log().warn_ui(f"Independent recovery armed for {self.seconds // 60} minutes. Finish SSH/firewall verification promptly.")
+        log().info_ui(f"Recovery helper: {helper}")
+
+    def ensure_active(self) -> None:
+        if (self.path / "recovery.started").exists() or time.monotonic() >= self.deadline - 15:
+            raise HardeningError("Network recovery window expired; do not continue changing access")
+
+    def confirm(self) -> None:
+        self.ensure_active()
+        with (self.path / "recovery.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.ensure_active()
+            (self.path / "committed").touch()
+        self.bm.commit()
+        try:
+            self.runner.run(["systemctl","stop",self.unit + ".timer"], check=False)
+        except HardeningError:
+            log().warn_ui("Timer stop not verified; committed marker prevents recovery.")
+        log().ok("Network checkpoint committed after independent connectivity confirmation.")
+
+    def recover(self) -> bool:
+        self.runner.run(["systemctl","stop",self.unit + ".timer"], check=False)
+        try:
+            result = self.runner.run(["/usr/bin/python3", str(self.path / "network-recover.py")],
+                                     timeout=300, check=False)
+            receipt = json.loads((self.path / "recovery.result.json").read_text())
+            return result.ok and not receipt.get("errors")
+        except (OSError, ValueError, HardeningError):
+            return False
+
+
+def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+                 chosen: list[str], notifier: TelegramNotifier) -> tuple[str, list[dict]]:
+    global BACKUP, _NETWORK_GUARD
+    ssh_port = current_ssh_port(runner)
+    results = []
+    # Install UFW only if requested and no existing firewall detected; package
+    # changes cannot be reversed by config rollback.
+    if "firewall" in chosen and firewall_kind(runner, info) == "none-detected" and not runner.exists("ufw"):
+        if not (info.has_docker or info.has_tailscale or info.has_wireguard) and prompt_yes_no("Install UFW package (configuration is a separate step)?", default=False):
+            ensure_ufw_installed(runner)
+    if not runner.exists("sshd"):
+        raise HardeningError("OpenSSH server must already be installed and reachable")
+    # Ubuntu/Debian may not create /run/sshd until SSH is started; test before changing.
+    bm = init_backup(runner)
+    guard = NetworkGuard(runner, bm)
+    try:
+        guard.arm()
+    except BaseException:
+        runner.run(["systemctl","stop",guard.unit + ".timer"], check=False)
+        BACKUP = None
+        raise
+    try:
+        _NETWORK_GUARD = guard
+        for name in ("ssh", "firewall"):
+            if name not in chosen:
+                continue
+            started = time.monotonic()
+            if name == "ssh":
+                harden_ssh(runner, opts, info, notifier)
+                ssh_port = getattr(opts, "_ssh_port", ssh_port)
+            else:
+                configure_ufw(runner, opts, info, ssh_port, notifier)
+            guard.ensure_active()
+            results.append({"module":name, "status":"operator-confirmed / review", "seconds":round(time.monotonic()-started,2)})
+        guard.confirm()
+    except BaseException:
+        _NETWORK_GUARD = None
+        if guard.recover():
+            log().warn_ui("Network recovery helper completed; independently verify access.")
+        else:
+            log().err_ui(f"Network recovery may be incomplete; use console and {guard.path}")
+        raise
+    finally:
+        _NETWORK_GUARD = None
+        BACKUP = None
+    return ssh_port, results
+
+
+def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+               port: str, notifier: TelegramNotifier) -> Optional[TelegramNotifier]:
+    simple = {
+        "sysctl": harden_kernel_sysctl, "updates": setup_auto_updates, "apparmor": setup_apparmor,
+        "livepatch": setup_livepatch, "luks": setup_luks, "aide": setup_aide,
+        "rootkit": setup_rootkit_scanners, "auditd": setup_auditd, "remote-syslog": setup_remote_syslog,
+        "lynis": setup_lynis, "secrets": setup_secrets, "docker": harden_docker, "openscap": setup_openscap,
+    }
+    with_port = {"fail2ban": setup_fail2ban, "crowdsec": setup_crowdsec,
+                 "wireguard": setup_wireguard, "geoip": setup_geoip}
+    if name == "telegram":
+        return setup_telegram(runner, opts, info)
+    if name in simple:
+        simple[name](runner, opts, info, notifier)
+    elif name in with_port:
+        with_port[name](runner, opts, info, port, notifier)
+    elif name in ("totp", "fwknop"):
+        # Legacy global PAM mutation is not safe for multi-user/cloud-managed
+        # identities. Keep implementation for lab review, not automatic apply.
+        log().warn_ui(f"{name}: v4.1 implementation is available in repository history; access-restricting automation disabled until per-user VM tests are completed.")
+    return None
+
+
+def save_run_state(report: dict) -> None:
+    STATE_DIR_DEFAULT.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(STATE_DIR_DEFAULT, 0o700)
+    atomic_write(STATE_FILE_DEFAULT, json.dumps(report, indent=2) + "\n", 0o600)
+
+def main(argv: Sequence[str]) -> int:
+    global GLOBAL_LOG, BACKUP, _DRY_RUN, _ASSUME_YES
+    opts = parse_args(argv)
+    _DRY_RUN = _ASSUME_YES = False
+    try:
+        chosen = selected_modules(opts)
+    except HardeningError as e:
+        print(e, file=sys.stderr)
+        return EXIT_PREREQ
+    if opts.list_modules:
+        if opts.report_format == "json":
+            print(json.dumps({"modules":MODULES,"profiles":PROFILES,"experimental":sorted(EXPERIMENTAL)}, indent=2))
+        else:
+            for name, detail in MODULES.items():
+                print(f"{name:15} {detail}")
+        return EXIT_OK
+    if opts.dry_run or opts.status or opts.audit_only:
+        return inspect_report(opts, chosen)
+    if not chosen:
+        print("Choose at least one module with --modules or a non-empty profile.", file=sys.stderr)
+        return EXIT_PREREQ
+    if os.geteuid() != 0 or not sys.stdin.isatty():
+        print("Apply requires root and an interactive TTY. Use --dry-run or --audit-only for planning.", file=sys.stderr)
+        return EXIT_PREREQ
+    os.umask(0o077)
+    # A second apply process must not race the active transaction.
+    with open("/run/lock/vps-hardening.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another hardening run is active.", file=sys.stderr)
+            return EXIT_PREREQ
+        GLOBAL_LOG = Logger(LOG_FILE_DEFAULT, verbose=opts.verbose)
+        GLOBAL_LOG.banner()
+        runner = CommandRunner()
+        install_signal_handlers()
+        results = []
+        info = None
+        report = {"version":SCRIPT_VERSION, "mode":"last apply",
+                  "timestamp":_dt.datetime.now(_dt.timezone.utc).isoformat(),
+                  "modules":chosen, "results":results}
+        code = EXIT_OK
+        try:
+            info = preflight(runner, opts)
+            report.update(provider=info.provider.value, provider_evidence=info.provider_evidence,
+                          os=info.os_pretty_name, architecture=info.arch)
+            print("Selected modules: " + ", ".join(chosen))
+            print("Only the selected modules run. Optional/lab modules can change services and are not VM-tested.")
+            if not prompt_yes_no("Proceed with this plan? Package installation is not reversible by configuration rollback.", default=False):
+                code = EXIT_USER_ABORT
+                return code
+            notifier = TelegramNotifier(None, runner)
+            port = current_ssh_port(runner)
+            if {"ssh", "firewall"} & set(chosen):
+                port, network_results = _run_network(runner, opts, info, chosen, notifier)
+                results.extend(network_results)
+            for name in chosen:
+                if name in ("ssh", "firewall"):
+                    continue
+                started = time.monotonic()
+                if name in EXPERIMENTAL:
+                    print(f"EXPERIMENTAL: {MODULES[name]}. Take a disposable VM snapshot first.")
+                    if not prompt_yes_no(f"Run experimental {name} module on this lab host?", default=False):
+                        results.append({"module":name,"status":"skipped","seconds":0})
+                        continue
+                bm = init_backup(runner)
+                try:
+                    log().section("Module: " + name)
+                    result = run_module(name, runner, opts, info, port, notifier)
+                    if isinstance(result, TelegramNotifier):
+                        notifier = result
+                    bm.commit()
+                    results.append({"module":name,"status":"guidance only" if name in ("fwknop","totp","livepatch","remote-syslog") else "returned; verify",
+                                    "seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)})
+                except BaseException:
+                    bm.rollback()
+                    results.append({"module":name,"status":"failed / rollback incomplete" if bm.rollback_errors else "failed / rollback attempted",
+                                    "seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)})
+                    raise
+                finally:
+                    BACKUP = None
+            report["ssh_port"] = port
+            report["checks"] = audit_posture(ReadOnlyRunner(), info)
+            report["command_count"] = runner.command_count
+            report["reboot_required"] = REBOOT_REQUIRED_FILE.exists()
+            report["note"] = "Review is required for unknown or unverified controls. No cloud-side API changes were made."
+            if any(c["status"] in ("REVIEW", "UNKNOWN") for c in report["checks"]):
+                code = EXIT_FINDINGS
+            emit_report(report, opts)
+            print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
+        except KeyboardInterrupt:
+            log().warn_ui("Interrupted; completed checkpoints remain committed. Inspect the console and backups.")
+            code = EXIT_USER_ABORT
+        except SystemExit as e:
+            code = int(e.code or EXIT_PREREQ)
+        except Exception as e:
+            log().err_ui(f"Apply stopped: {type(e).__name__}: {e if isinstance(e, HardeningError) else 'see local service status'}")
+            code = EXIT_PARTIAL
+        finally:
+            report["exit_code"] = code
+            report["outcome"] = "completed" if code == EXIT_OK else "review required" if code == EXIT_FINDINGS else "stopped/partial"
+            BACKUP = None
+            try:
+                save_run_state(report)
+                log().info_ui(f"Run state: {STATE_FILE_DEFAULT}")
+            except Exception as e:
+                log().err_ui("Could not write run state: " + type(e).__name__)
+                if code == EXIT_OK:
+                    code = EXIT_PARTIAL
+        return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+
+  

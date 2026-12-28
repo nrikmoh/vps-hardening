@@ -1,0 +1,177 @@
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/README.md b/README.md[m
+[1mindex 437e2cb..edc1fc1 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -1,10 +1,165 @@[m
+[31m-# vps-hardening[m
+[31m-VPS hardening automation script[m
+[32m+[m[32m# VPS Hardening v4.2[m
+ [m
+[31m-Run the command below on Linux:[m
+[32m+[m[32m**OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**[m
+ [m
+[31m-curl -O https://raw.githubusercontent.com/nrikmoh/vps-hardening/main/v4.1-harden.py[m
+[32m+[m[32mAn evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.[m
+ [m
+[31m-sudo chmod +x v4.1-harden.py[m
+[32m+[m[32m> **Release status:** local regression-tested release candidate. This is not a certified production baseline or a completed multi-cloud VM qualification. Run the acceptance plan on disposable VMs before using apply mode on a server that matters. Cloud configuration is guidance-only: no cloud API credentials, permissions, or security rules are modified.[m
+ [m
+[31m-sudo python3 v4.1-harden.py[m
+[32m+[m[32m## Quick start[m
+[32m+[m
+[32m+[m[32mPython 3.8+ is intended for the existing Ubuntu/Debian target range. Apply requires an interactive root terminal, systemd, APT, existing SSH service for network changes, and a verified out-of-band console plus a restorable snapshot.[m
+[32m+[m
+[32m+[m[32m```bash[m
+[32m+[m[32mpython3 v4.2-harden.py --version[m
+[32m+[m[32mpython3 v4.2-harden.py --list-modules[m
+[32m+[m
+[32m+[m[32m# No root or system modifications required for the plan[m
+[32m+[m[32mpython3 v4.2-harden.py --dry-run --profile balanced[m
+[32m+[m[32mpython3 v4.2-harden.py --dry-run --provider oracle --report-format json[m
+[32m+[m
+[32m+[m[32m# Read-only host observations; root improves visibility of effective SSH/firewall settings[m
+[32m+[m[32msudo python3 v4.2-harden.py --audit-only --report-format json[m
+[32m+[m
+[32m+[m[32m# Apply only on an isolated, backed-up lab VM with tested console access[m
+[32m+[m[32msudo python3 v4.2-harden.py --profile balanced[m
+[32m+[m
+[32m+[m[32m# Optional selective apply, after reading the plan[m
+[32m+[m[32mpython3 v4.2-harden.py --dry-run --modules sysctl,updates[m
+[32m+[m[32msudo python3 v4.2-harden.py --modules sysctl,updates[m
+[32m+[m
+[32m+[m[32m# Inspect last saved run[m
+[32m+[m[32msudo python3 v4.2-harden.py --status --report-format json[m
+[32m+[m[32m```[m
+[32m+[m
+[32m+[m[32mThe dry-run describes the selected modules, detected provider and prerequisites. It does **not** predict an exact command-by-command diff; interactive choices and validation happen during apply. It has an allow-listed read-only runner and does not initialize a file logger, backup directory, notifier, package installation, or cloud API.[m
+[32m+[m
+[32m+[m[32mUse `--provider auto` (default) for local detection, or explicitly override with `oracle`, `aws`, `gcp`, `azure`, `digitalocean`, `linode`, `vultr`, `hetzner`, `kvm`, or `other`. The provider override only changes guidance. The script refuses `--assume-yes` in apply mode.[m
+[32m+[m
+[32m+[m[32m## Provider-aware design[m
+[32m+[m
+[32m+[m[32mProvider detection uses local cloud-init cloud-id and DMI product/vendor signals, then a generic virtualization fallback. It does not query the link-local instance metadata service or obtain IAM credentials. It records which evidence was used; ambiguous Hyper-V and KVM are not asserted to be a particular cloud.[m
+[32m+[m
+[32m+[m[32m| Provider | Cloud firewall layer | Recovery path | Storage guidance |[m
+[32m+[m[32m| --- | --- | --- | --- |[m
+[32m+[m[32m| Oracle Cloud Infrastructure (primary target) | VNIC network security groups, subnet security lists; check ZPR | Instance console connection / Cloud Shell | Boot/block volume encryption and Vault key policy |[m
+[32m+[m[32m| AWS EC2 | ENI security groups, subnet network ACLs | EC2 Serial Console, if eligible | EBS encryption/KMS/snapshots |[m
+[32m+[m[32m| Google Compute Engine | VPC firewall policies/rules, instance tags/service account | Serial console, if permitted | Persistent Disk encryption/KMS, preserve OS Login |[m
+[32m+[m[32m| Microsoft Azure | Effective NSG rules on NIC and subnet | Azure Serial Console | Managed disk encryption; preserve Entra SSH extensions |[m
+[32m+[m[32m| DigitalOcean | Cloud Firewalls | Recovery Console | Provider storage/backups |[m
+[32m+[m[32m| Akamai/Linode | Cloud Firewall | LISH | Provider storage/backups |[m
+[32m+[m[32m| Vultr | Firewall group | Instance console | Provider storage/backups |[m
+[32m+[m[32m| Hetzner | Cloud Firewalls | Console/Rescue | Provider storage/backups |[m
+[32m+[m[32m| Generic / unknown | Manual upstream firewall inspection | Verified console | Manual storage/backups |[m
+[32m+[m
+[32m+[m[32m**OCI is special:** the host can already contain provider-supplied iptables rules. The script recognizes a default-deny or unconditional terminal REJECT/DROP, preserves those rules rather than flushing them or layering UFW over them, and adds only explicitly required port access when necessary. Custom/native firewall policy is not replaced automatically. Cloud security lists and NSGs must separately allow required traffic from the intended source CIDR.[m
+[32m+[m
+[32m+[m[32mProvider and networking guidance is not proof that a particular provider configuration is secure. The operator must test the actual external access path; cloud firewalls, routing, IAM, security groups, NACLs, tailscale/VPN routes, and physical console access are outside the script's control.[m
+[32m+[m
+[32m+[m[32m### Intended host matrix[m
+[32m+[m
+[32m+[m[32m| OS | Architecture | Status |[m
+[32m+[m[32m|---|---|---|[m
+[32m+[m[32m| Ubuntu 20.04 / 22.04 / 24.04 | x86_64 / ARM64 | Intended inherited targets; VM tests pending |[m
+[32m+[m[32m| Debian 11 / 12 | x86_64 / ARM64 | Intended inherited targets; VM tests pending |[m
+[32m+[m[32m| Debian 13 | x86_64 | Local read-only smoke and unit tests only; not an apply target yet |[m
+[32m+[m[32m| Other Linux / Windows / non-systemd | — | No automatic apply support |[m
+[32m+[m
+[32m+[m[32mAn unlisted Debian/Ubuntu release requires `--allow-untested-os` and explicit acceptance. Other distributions (including Oracle Linux) are not supported by the APT-based apply engine. Use supported and security-maintained OS images; Ubuntu 20.04 may need appropriate extended maintenance coverage.[m
+[32m+[m
+[32m+[m[32m## Profiles[m
+[32m+[m
+[32m+[m[32m| Profile | Modules |[m
+[32m+[m[32m| --- | --- |[m
+[32m+[m[32m| minimal | SSH, host firewall, sysctl, unattended updates |[m
+[32m+[m[32m| balanced (default) | minimal + Fail2ban and AppArmor inspection |[m
+[32m+[m[32m| maximum | balanced + auditd, Lynis and AIDE |[m
+[32m+[m[32m| docker | minimal + AppArmor inspection and Docker-aware review/config |[m
+[32m+[m[32m| custom | explicit comma-separated `--modules` selection |[m
+[32m+[m
+[32m+[m[32mThe maximum profile is not inherently suitable for a tiny VPS. Explicitly select the modules appropriate to a workload. Neither the balanced nor maximum profiles automatically run experimental network/encryption modules.[m
+[32m+[m
+[32m+[m[32m### Changes from v4.1[m
+[32m+[m
+[32m+[m[32m- **Separate plan/audit from apply.** No simulated success used for verification; unavailable checks are unknown, not passes.[m
+[32m+[m[32m- **SSH transaction.** Detect current access port, preserve cloud identity directives, validate effective OpenSSH config, retain previous firewall access rules for later review, and require a fresh remote login even for authentication-only changes.[m
+[32m+[m[32m- **Independent recovery.** The network stage snapshots tracked configuration, IPv4/IPv6 iptables runtime state where available, and recognized SSH activation state. A transient systemd timer invokes a separate root-owned Python recovery helper after ten minutes unless the operator confirms. It is not a full VM restore.[m
+[32m+[m[32m- **Config backups.** First snapshot wins, new files are tracked, managed writes are atomic, restrictive permissions are used, and rollback errors are recorded.[m
+[32m+[m[32m- **Idempotency-oriented core.** Unchanged managed writes are skipped; a known working AIDE database is not deleted; Docker settings are merged; existing VPN key files are not regenerated.[m
+[32m+[m[32m- **APT optimization.** Cache successful repository refresh per run; failed refresh remains retryable; installation uses a lock timeout and a noninteractive package frontend. No global unattended package cleanup or automatic reboot.[m
+[32m+[m[32m- **Credential protection.** Do not log command arguments or stdout/stderr; Telegram token entry is hidden; optional service receives its credential via systemd LoadCredential when available. Older systemd images use notifier-only mode. New monitoring scripts use local logs rather than exposing a bot token to curl command lines.[m
+[32m+[m[32m- **Storage safety.** LUKS module creates a new file-backed lab image only, rejects existing image/mapper names, and optionally enrolls and tests a recovery keyfile. It does not edit boot/mount config or format existing block devices.[m
+[32m+[m[32m- **Experimental and guide-only controls.** TOTP/SPA restriction is deferred pending per-user VM tests; Livepatch guides official subscription setup; remote syslog creates a disabled example. Original v4.1 remains the historical reference.[m
+[32m+[m[32m- **Honest evidence.** Structured plan, audit, last-run state, module durations and explicit review/unknown outcomes.[m
+[32m+[m
+[32m+[m[32m## Architecture[m
+[32m+[m
+[32m+[m[32m```mermaid[m
+[32m+[m[32mflowchart TD[m
+[32m+[m[32m  A[Local inventory and provider evidence] --> B{Mode}[m
+[32m+[m[32m  B -->|Plan or audit| C[Allow-listed reads][m
+[32m+[m[32m  C --> D[Text or JSON report][m
+[32m+[m[32m  B -->|Apply| E[Root and TTY; snapshot and console confirmation][m
+[32m+[m[32m  E --> F[Network config and runtime snapshot][m
+[32m+[m[32m  F --> G[Arm independent recovery timer][m
+[32m+[m[32m  G --> H[Apply SSH/firewall and verify second login][m
+[32m+[m[32m  H -->|Verified| I[Commit network checkpoint][m
+[32m+[m[32m  H -->|Failure or timeout| J[Run recovery helper][m
+[32m+[m[32m  I --> K[Selected independent module checkpoints][m
+[32m+[m[32m  K --> L[Host audit and run state][m
+[32m+[m[32m```[m
+[32m+[m
+[32m+[m[32m## Run state and recovery[m
+[32m+[m
+[32m+[m[32m- Log: `/var/log/vps-hardening-v4.2.log` (root-only).[m
+[32m+[m[32m- State: `/var/lib/vps-hardening/state.json` (root-only).[m
+[32m+[m[32m- Configuration backups: `/var/backups/vps-harden/<timestamp>-<id>/`, including manifest where tracked.[m
+[32m+[m[32m- Network checkpoint: its backup directory also contains `network-recover.py`, `network.json`, optional iptables snapshots, and a recovery receipt if invoked. The actual directory is printed by the script.[m
+[32m+[m
+[32m+[m[32mDo not make concurrent administrative firewall or SSH changes while a network checkpoint is armed. The helper can restore tracked config and replay captured iptables tables, but cannot restore arbitrary native nftables policy, package state, cloud firewall rules, external workload state, or survive a reboot of the VM as a transient timer. It does not promise the original SSH session will survive. If recovery fails, use the provider console and VM snapshot. The script deliberately keeps committed earlier checkpoints if a later independent module fails; do not assume a full-run rollback.[m
+[32m+[m
+[32m+[m[32m| Exit status | Meaning |[m
+[32m+[m[32m| --- | --- |[m
+[32m+[m[32m| 0 | Successful command, or no host review/unknown findings in apply/audit |[m
+[32m+[m[32m| 2 | Invalid or unsupported prerequisites/options |[m
+[32m+[m[32m| 4 | Review or unknown host findings; manual investigation needed |[m
+[32m+[m[32m| 5 | Apply stopped/partial, recovery may be required |[m
+[32m+[m[32m| 130 | User interrupted/aborted |[m
+[32m+[m
+[32m+[m[32mProvider controls are reported as MANUAL rather than automatically certified. The overall audit is not a CIS score and is not a compliance certification.[m
+[32m+[m
+[32m+[m[32m## Development and evidence[m
+[32m+[m
+[32m+[m[32m```bash[m
+[32m+[m[32mpython3 -m py_compile v4.2-harden.py tests/test_hardening.py[m
+[32m+[m[32mpython3 -m unittest discover -s tests -v[m
+[32m+[m[32m```[m
+[32m+[m
+[32m+[m[32mNo root or third-party Python package is needed for the tests. **48 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, and Docker config merge. The exact test output is included in TEST-RESULTS.txt.[m
+[32m+[m
+[32m+[m[32mA GitHub Actions workflow is included for a Python version matrix; it has not been run in the actual GitHub repository yet. No live hardening command was executed against a VPS during development. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.[m
+[32m+[m
+[32m+[m[32m## Threat model and limitations[m
+[32m+[m
+[32m+[m[32mThis is a defensive host security automation project, not an intrusion tool. It helps reduce accidental exposure, weak host settings, brute-force risk, and config drift. It does not protect against a compromised root account, cloud control-plane compromise, malicious provider, insecure applications, exposed container ports, or physical attacks.[m
+[32m+[m
+[32m+[m[32m- Password/TOTP policy is not blindly changed: a verified non-root admin path must exist first, and cloud-managed identity/MFA may require manual review.[m
+[32m+[m[32m- A host firewall being active does not prove its rules or upstream cloud policies are correct; Docker published ports require a backend-specific review.[m
+[32m+[m[32m- Optional helpers (WireGuard, GeoIP, AIDE, auditd, CrowdSec, rootkit tools, OpenSCAP) remain unqualified across distros and workloads. Review their runtime configuration, repository availability, resource cost, and failure output in an isolated VM. Do not assume their execution implies success.[m
+[32m+[m[32m- No external package installer scripts are downloaded and executed by the core. Optional packages may require manually configured trusted/signed repositories.[m
+[32m+[m[32m- Local LUKS keyfiles on the same unencrypted root disk do not protect against theft of both the disk and key. Store recovery material separately.[m
+[32m+[m[32m- Rootkit/AIDE baselines are only meaningful if established on a known-clean, verified system.[m
+[32m+[m[32m- No performance benchmark across real cloud machines has been performed.[m
+[32m+[m
+[32m+[m[32m## References[m
+[32m+[m
+[32m+[m[32m- [OCI security lists](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securitylists.htm) · [OCI NSGs](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/networksecuritygroups.htm) · [OCI console](https://docs.oracle.com/en-us/iaas/Content/Compute/References/serialconsole.htm)[m
+[32m+[m[32m- [AWS security groups](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-security-groups.html)[m
+[32m+[m[32m- [Google Cloud firewall rules](https://cloud.google.com/firewall/docs/firewalls)[m
+[32m+[m[32m- [Azure NSGs](https://learn.microsoft.com/azure/virtual-network/network-security-groups-overview) · [Azure Serial Console](https://learn.microsoft.com/troubleshoot/azure/virtual-machines/linux/serial-console-linux)[m
+[32m+[m[32m- [OpenSSH effective configuration](https://man.openbsd.org/sshd.8) · [sshd_config](https://man.openbsd.org/sshd_config)[m
+[32m+[m[32m- [Docker firewall behavior](https://docs.docker.com/engine/network/packet-filtering-firewalls/)[m
+[32m+[m[32m- [LUKS keyslot enrollment](https://man7.org/linux/man-pages/man8/cryptsetup-luksaddkey.8.html)[m
+[32m+[m[32m- [systemd service credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)[m
+[32m+[m
+[32m+[m[32mUpstream project: [nrikmoh/vps-hardening](https://github.com/nrikmoh/vps-hardening). Keep original repository licensing and attribution; this release candidate does not invent a license.[m

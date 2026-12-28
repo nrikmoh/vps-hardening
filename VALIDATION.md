@@ -1,0 +1,73 @@
+# Validation and portfolio evidence
+
+The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
+
+## 1. Cloud acceptance matrix
+
+Start with Oracle Cloud; use small disposable supported Linux instances only. Test amd64 and OCI Ampere ARM64 where available. Use snapshots, tested console access, an existing non-root sudo account, restricted provider ingress and a second terminal. Restore/delete the lab VM after completion to avoid costs.
+
+| ID | Platform | Suggested image | Architecture | Status |
+|---|---|---|---|---|
+| OCI-01 | OCI with stock host iptables | Ubuntu 24.04 | ARM64 (Ampere) | Pending |
+| OCI-02 | OCI | Ubuntu 22.04 | x86_64 | Pending |
+| OCI-03 | OCI | Ubuntu 24.04 socket-activated SSH | x86_64 | Pending |
+| AWS-01 | EC2 | Ubuntu 24.04 | x86_64 | Pending |
+| AZ-01 | Azure VM | Ubuntu 24.04 | x86_64 | Pending |
+| GCP-01 | Compute Engine (OS Login) | Debian 12 | x86_64 | Pending |
+| GEN-01 | Generic or other VPS | Debian 12 | x86_64 | Pending |
+| DOCKER-01 | VM with existing workloads | Ubuntu 24.04 | x86_64 | Pending |
+
+## 2. Acceptance sequence (repeat per VM)
+
+1. Record provider, region/class (redact personal identifiers), OS release, architecture, SSH activation mode and actual firewall backend.
+2. Confirm serial/console access and take a restorable snapshot. Verify a second independent SSH session and sudo access.
+3. Capture a pre-hardening audit and plan. Save the JSON output outside the VM if needed. Check that dry-run makes no log/config/backup/state changes.
+4. Apply the minimal profile interactively, keeping the initial port. Verify a separate session and required application functionality.
+5. Repeat with balanced profile only after baseline passes.
+6. Run a second apply; verify stable managed content and no unnecessary key generation or service restarts. Record any modification.
+7. Test controlled fail conditions in isolated lab: rejected manual SSH confirmation; intentionally overridden SSH directive; timer expiry before confirm. Confirm access is restored using the second machine and console. Record recovery receipt, time, and residual changes. **Do not perform recovery injection on a production server.**
+8. Validate a port migration in the lab, where wanted, by explicitly opening the correct source CIDR in the provider firewall. Keep the prior rule until the new access works; do not treat nondefault port as an authentication control.
+9. Verify OCI provider-shipped host rules still exist and that IPv4/IPv6 connectivity behaves as intended. On AWS/Azure/GCP confirm provider-level firewall rules remain unchanged by the script.
+10. Reboot only after confirming console access. Re-check SSH, rules persistence, security timers, and workload health.
+11. Capture post-hardening audit and compare exact controls to pre-hardening audit. Investigate REVIEW/UNKNOWN; do not suppress them.
+12. For Docker: check published ports from the authorized second machine, preserve daemon settings and test existing workloads before/after any restart.
+13. Test optional modules individually with separate disposable snapshots, including AIDE baseline retention and LUKS new-image key enrollment. Do not combine experiments prematurely.
+
+## 3. Evidence table template (fill with real data)
+
+| Test ID | Commit SHA | OS / arch / provider | Precondition | Expected result | Observed result | Artifact | Pass / Fail |
+|---|---|---|---|---|---|---|---|
+| OCI-01 / plan | | | | Correct provider guidance, no writes | | redacted plan JSON | |
+| OCI-01 / SSH | | | | Fresh login succeeds | | sanitized outputs | |
+| OCI-01 / rollback | | | | Prior working access restored | | recovery receipt | |
+| OCI-01 / rerun | | | | Keys/config preserved | | before/after hash | |
+| OCI-01 / reboot | | | | Services and firewall persist | | audit JSON | |
+| AWS-01 / plan & apply | | | | AWS guidance, healthy instance | | redacted audit | |
+| AZ-01 / plan & apply | | | | Azure guidance, healthy instance | | redacted audit | |
+| GCP-01 / plan & apply | | | | GCP guidance and OS Login retained | | redacted audit | |
+
+Use `git rev-parse HEAD` after committing the release in your repository, and record the exact SHA used for each trial. Use test-run screenshots only after reviewing them for secrets, IPs, usernames, private hostnames, tenant IDs, and recovery credentials.
+
+## 4. Measure performance rather than invent improvements
+
+Record for v4.1 and v4.2 on comparable fresh disposable snapshots, with identical packages/modules and OS:
+
+- total runtime and module duration
+- number of successful APT repository refreshes
+- peak RAM and disk usage during expensive scanners
+- service restart count
+- time to recover after controlled network failure
+- number of verified, review and unknown audit controls
+- change count and duration on repeat execution
+
+v4.2's cached successful APT refresh and skipped identical managed writes are demonstrated with local tests. No end-to-end benchmark has been run.
+
+## 5. Suggested GitHub presentation
+
+Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.0 — OCI-first provider-aware hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
+
+A transparent portfolio statement (after you personally run the tests):
+
+> Evolved a standalone Linux VPS hardening automation project into an OCI-first, provider-aware tool with a separated read-only plan/audit path, guarded SSH/firewall changes, configuration backups, provider-specific operator guidance, and reproducible regression tests. Validated controls and recovery behavior in authorized disposable cloud labs; documented limitations and trade-offs.
+
+Replace the last sentence with the exact cloud lab results you have actually completed. Be ready to explain the threat model, trade-offs around remote access, recovery deadlines, cloud-versus-host firewalls, and why test evidence is stronger than a claimed compliance score.
