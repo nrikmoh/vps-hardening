@@ -10,6 +10,17 @@ test_apt_update_cached_only_on_success (test_hardening.CommandTests.test_apt_upd
 test_capture_failed_is_empty (test_hardening.CommandTests.test_capture_failed_is_empty) ... ok
 test_failed_apt_update_can_retry (test_hardening.CommandTests.test_failed_apt_update_can_retry) ... ok
 test_no_command_output_or_tokens_logged (test_hardening.CommandTests.test_no_command_output_or_tokens_logged) ... ok
+test_crowdsec_conflict_is_skipped (test_hardening.FinalStabilizationTests.test_crowdsec_conflict_is_skipped) ... ok
+test_existing_admin_with_key_is_not_modified (test_hardening.FinalStabilizationTests.test_existing_admin_with_key_is_not_modified) ... ok
+test_external_observation_does_not_invent_external_reachability (test_hardening.FinalStabilizationTests.test_external_observation_does_not_invent_external_reachability) ... ok
+test_guard_caps_timeout_and_serializes_command (test_hardening.FinalStabilizationTests.test_guard_caps_timeout_and_serializes_command) ... ok
+test_local_closure_requires_old_absence_and_new_presence (test_hardening.FinalStabilizationTests.test_local_closure_requires_old_absence_and_new_presence) ... ok
+test_local_key_symlink_and_managed_policy_are_not_reused (test_hardening.FinalStabilizationTests.test_local_key_symlink_and_managed_policy_are_not_reused) ... ok
+test_local_keys_preserve_restrictions_and_deduplicate_fingerprints (test_hardening.FinalStabilizationTests.test_local_keys_preserve_restrictions_and_deduplicate_fingerprints) ... ok
+test_network_migration_offers_previous_port_cleanup_and_records_verification (test_hardening.FinalStabilizationTests.test_network_migration_offers_previous_port_cleanup_and_records_verification) ... ok
+test_previous_port_record_survives_unrelated_run_state (test_hardening.FinalStabilizationTests.test_previous_port_record_survives_unrelated_run_state) ... ok
+test_reuse_selected_key_without_hidden_input (test_hardening.FinalStabilizationTests.test_reuse_selected_key_without_hidden_input) ... ok
+test_wireguard_decline_has_explicit_status (test_hardening.FinalStabilizationTests.test_wireguard_decline_has_explicit_status) ... ok
 test_active_ufw_first (test_hardening.FirewallTests.test_active_ufw_first) ... ok
 test_admin_cidr_ipv6 (test_hardening.FirewallTests.test_admin_cidr_ipv6) ... ok
 test_cidr (test_hardening.FirewallTests.test_cidr) ... ok
@@ -77,6 +88,6 @@ test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source
 test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
 
 ----------------------------------------------------------------------
-Ran 77 tests in 1.446s
+Ran 88 tests in 1.061s
 
 OK

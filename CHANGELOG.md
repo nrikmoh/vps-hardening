@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.2.3 — final stabilization candidate
+
+- Require effective configuration and live TCP listener verification before committing an SSH port migration. Offer exact stale host-rule cleanup in the same workflow, prompt for an external client observation, keep cloud changes manual, and record last migration separately from generic run state.
+- Reuse selected validated existing local public keys by fingerprint and retain already configured eligible personal administrators unchanged. Never strip key restrictions or copy private keys.
+- Serialize guarded commands and atomic writes with the independent recovery helper, reserve time for recovery and refuse package changes while the guard is armed. Live fault-injection testing remains required.
+- Report more explicit module outcomes and audit findings; avoid overlapping intrusion engines and unverified service success.
+- 88 local regression tests (11 new). New CI, OCI reboot/rerun/recovery tests, and multi-provider VM acceptance remain pending. Not a stable or certified release.
+
 ## v4.2.2 — account personalization and old SSH rule review (release candidate)
 
 - Add optional `personalize` module: new local sudo user, public key validation and protected password prompt; verify effective key-only SSH and independent access. Separate account expiry and explicitly confirmed removal of the already-expired default Ubuntu account, never the active user; retain home files and reject live processes. Account management is not a general rollback mechanism.
