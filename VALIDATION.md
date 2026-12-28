@@ -90,7 +90,7 @@ Replace the last sentence with the exact cloud lab results you have actually com
 - Re-run the audit after unrelated module runs and reboot; confirm it rechecks the previous port and retains history without claiming an old external result still holds.
 - Verify a local existing eligible key is offered by fingerprint and a new user receives only the explicitly selected public key. Verify an existing personal sudo user is not modified and its SSH login still works. Test no-key, restricted, symlinked, bad permissions, provider-managed identities and denied login cases; verify no private key copy, key policy weakening or silent overwrite.
 - Re-run the same guided selection and verify service settings and workloads remain healthy. Test password-prompted sudo and retirement/reboot separately on disposable instances; retain the old user until the replacement login and recovery work.
-- Check every selected optional module's reported outcomes against observed services/configuration. Validate provider detection/guidance with AWS, Azure, GCP and generic VPS images in the matrix before promoting broad support claims. Record exact commit, test conditions, results and residual manual controls. 
+- Check every selected optional module's reported outcomes against observed services/configuration. Validate provider detection/guidance with AWS, Azure, GCP and generic VPS images in the matrix before promoting broad support claims. Record exact commit, test conditions, results and residual manual controls.
 
 ## 9. Verification-first and adopted controls acceptance (v4.2.4; pending)
 
