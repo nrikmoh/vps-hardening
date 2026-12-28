@@ -1,12 +1,31 @@
-# VPS Hardening v4.2
+# VPS Hardening v4.2.1
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** local regression-tested release candidate. This is not a certified production baseline or a completed multi-cloud VM qualification. Run the acceptance plan on disposable VMs before using apply mode on a server that matters. Cloud configuration is guidance-only: no cloud API credentials, permissions, or security rules are modified.
+> **Release status:** v4.2.1 guided-menu release candidate. The original v4.2.0 RC1 passed GitHub Actions on Python 3.8/3.10/3.12 and completed a Balanced-profile trial on OCI Ubuntu 24.04 x86_64 with review findings. This updated build requires fresh CI and lab validation. This is not a certified production baseline or a completed multi-cloud VM qualification. Run the acceptance plan on disposable VMs before using apply mode on a server that matters. Cloud configuration is guidance-only: no cloud API credentials, permissions, or security rules are modified.
 
-## Quick start
+## Quick start — beginners
+
+Read [BEGINNER-GUIDE.md](BEGINNER-GUIDE.md) first. You can also view built-in help without root or configuration writes:
+
+```bash
+python3 v4.2-harden.py --beginner-guide
+python3 v4.2-harden.py --dry-run
+```
+
+The plain apply command now launches a provider-aware menu rather than silently selecting Balanced:
+
+```bash
+sudo python3 v4.2-harden.py
+```
+
+Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help or **0** to cancel without applying.
+
+The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
+
+## Advanced quick start
 
 Python 3.8+ is intended for the existing Ubuntu/Debian target range. Apply requires an interactive root terminal, systemd, APT, existing SSH service for network changes, and a verified out-of-band console plus a restorable snapshot.
 
@@ -72,7 +91,8 @@ An unlisted Debian/Ubuntu release requires `--allow-untested-os` and explicit ac
 | Profile | Modules |
 | --- | --- |
 | minimal | SSH, host firewall, sysctl, unattended updates |
-| balanced (default) | minimal + Fail2ban and AppArmor inspection |
+| guided (menu option 1 or `--profile guided`) | Every module offered interactively; compatible selections only |
+| balanced (recommended baseline; default read-only plan) | minimal + Fail2ban and AppArmor inspection |
 | maximum | balanced + auditd, Lynis and AIDE |
 | docker | minimal + AppArmor inspection and Docker-aware review/config |
 | custom | explicit comma-separated `--modules` selection |
@@ -135,9 +155,9 @@ python3 -m py_compile v4.2-harden.py tests/test_hardening.py
 python3 -m unittest discover -s tests -v
 ```
 
-No root or third-party Python package is needed for the tests. **48 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, and Docker config merge. The exact test output is included in TEST-RESULTS.txt.
+No root or third-party Python package is needed for the tests. **60 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, and Docker config merge. The exact test output is included in TEST-RESULTS.txt.
 
-A GitHub Actions workflow is included for a Python version matrix; it has not been run in the actual GitHub repository yet. No live hardening command was executed against a VPS during development. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. RC1 passed all six GitHub checks; the v4.2.1 source has not yet run in GitHub Actions, nor has its new menu been applied on a live VPS. The user-reported OCI trial of RC1 completed Balanced with a firewall REVIEW, not full provider qualification. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

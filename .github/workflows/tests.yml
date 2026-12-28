@@ -23,4 +23,3 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Verify OCI plan JSON
         run: python v4.2-harden.py --dry-run --provider oracle --report-format json | python -m json.tool
-

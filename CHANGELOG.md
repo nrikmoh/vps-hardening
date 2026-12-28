@@ -1,5 +1,15 @@
 # Changelog
 
+## v4.2.1 — guided-menu release candidate
+
+- No-argument interactive menu with provider-specific console, storage and cloud-firewall guidance.
+- Full guided and custom selection, with beginner explanations for all 22 module entries and one mutually exclusive intrusion-engine choice.
+- Explicit profile and module commands remain available. Read-only CLI paths remain non-interactive; `--beginner-guide` prints safety and usage information.
+- High-risk modules remain opt-in and guidance-only features are clearly identified. Existing apply safeguards are unchanged.
+- Plan selection and cancellation occur before the root apply logger, lock, backup or state writes. Selected-module progress and review completion messages clarify the outcome.
+- Twelve new local regression tests for the menu, cancellation, read-only audit, defaults, skip options and module ordering. Pin CI runner to Ubuntu 24.04; use Linux LF line endings.
+- RC1 CI and the initial user-reported OCI Balanced test are prior-version evidence; requalify this candidate.
+
 ## v4.2.0 — release candidate
 
 ### Added

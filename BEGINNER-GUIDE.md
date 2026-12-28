@@ -1,0 +1,57 @@
+# Beginner guide — VPS Hardening v4.2.1
+
+This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs, not an antivirus or compliance certification. Cloud provider detection changes the operator instructions; the tool does not access or alter cloud accounts. **Start on a disposable test VPS with a verified recovery console and a restorable backup.**
+
+## First run
+
+1. Download the script and the matching `SHA256SUMS` from the same [GitHub release](https://github.com/nrikmoh/vps-hardening/releases). Run `sha256sum -c SHA256SUMS` in the download directory. Stop if the hash is not OK.
+2. Keep your existing SSH terminal open. Verify a **second independent login** using the existing SSH port, an authorized SSH key and a non-root user with sudo. Check your provider console and snapshot recovery first. Never paste keys, passwords, bot tokens or subscription tokens into issue reports.
+3. Print the built-in guide, then preview the baseline without making changes:
+
+   ```bash
+   python3 v4.2-harden.py --beginner-guide
+   python3 v4.2-harden.py --dry-run
+   ```
+
+4. Start the guided menu in an interactive terminal only:
+
+   ```bash
+   sudo python3 v4.2-harden.py
+   ```
+
+5. Select **1** for all module choices in a single plan, **3** for Balanced or **6** for custom. Read each explanation; `y` means include and `n` means skip. Enter uses the displayed default. Existing hardened machines should skip unnecessary repeat work. Selecting a module is a plan, not final apply consent. The script subsequently summarizes the plan, performs preflight and asks further confirmations. Select **7** for read-only audit, **8** for help, **0** to exit. Do not select unknown or experimental features on a server you rely on.
+
+## Understand the options
+
+| Feature | Plain-language meaning | Beginner advice |
+|---|---|---|
+| SSH | Remote access to Linux | Keep the current port. Don't disable password/root login until a second verified key-based sudo login works and managed identities/MFA are not affected. |
+| Host firewall | Local inbound/outbound traffic rules | Keep existing rules and required service access. Check cloud rules separately. Never blindly flush OCI rules. |
+| Sysctl | Kernel security settings | Baseline settings only; provider-specific routes remain intact. |
+| Fail2ban / CrowdSec | Repeated-abuse blocking | Choose **one** in the tool; don't automatically replace an existing service. |
+| Updates | Security patch scheduling | Recommended, but schedule maintenance and review required reboots. |
+| AppArmor | Application confinement | Inspect existing profiles. Do not force new profiles onto workloads blindly. |
+| Auditd, Lynis, AIDE, rootkit scanners, OpenSCAP | Logging, assessment and integrity tools | Optional; use a clean baseline and adequate CPU, RAM and disk. Findings do not prove compliance. |
+| Telegram | Notification integration | Optional; protect bot credentials. |
+| WireGuard / LUKS / GeoIP | VPN, new lab encryption image, manual geographic-policy example | Experimental; test on a separate disposable lab VM. LUKS is not automatic encryption of an existing VPS disk. |
+| TOTP, SPA, Livepatch, remote syslog | MFA, packet authorization, live patching, log forwarding | Guidance-only in this candidate; remote syslog may generate an example but does not activate transmission. |
+| Docker | Container configuration and inspection | Only when Docker exists; review published ports and schedule any restart. |
+| SOPS/age | Configuration secret encryption tools | Optional; backup keys safely. |
+
+## Cloud rules are separate from Linux rules
+
+Read the provider-specific instructions printed by the tool. On OCI, review the VNIC Network Security Groups and subnet Security Lists. On AWS, review the ENI security group and subnet NACL. On Azure, review effective NSG rules. On GCP, review VPC firewall rules and OS Login. Do not change or remove cloud ingress while the old access path remains necessary. Confirm a new independent SSH session before closing an old one. The tool does not change cloud API rules.
+
+## After the run
+
+```bash
+sudo python3 v4.2-harden.py --status
+sudo python3 v4.2-harden.py --audit-only
+```
+
+- **PASS**: the expected setting was observed by a check.
+- **REVIEW / UNKNOWN / MANUAL**: investigate before claiming security or provider compliance.
+- **Guidance only / skipped / returned; verify**: not proof a feature is active. Read the module log and verify the service.
+- Exit code **4** is review findings, not necessarily an interrupted run. Exit **5** indicates a partial or failed apply. See README for the complete exit-code and recovery explanation.
+
+If SSH fails, don't close your existing terminal. The network recovery timer attempts to restore its tracked changes if not confirmed; use your tested provider console and snapshot if recovery is incomplete. Do not assume file backups reverse package installation, cloud rules, arbitrary native firewall state or workload changes. Report only sanitized test evidence.
