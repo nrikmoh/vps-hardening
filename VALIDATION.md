@@ -1,6 +1,6 @@
 # Validation and portfolio evidence
 
-The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. That evidence does not qualify the new v4.2.1 build or optional modules. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
+The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. The v4.2.1 live menu and services were subsequently exercised on OCI; see OCI-VALIDATION.md. The v4.2.2 build and its new mutation paths have not been live-tested. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
 
 ## 1. Cloud acceptance matrix
 
@@ -19,7 +19,7 @@ Start with Oracle Cloud; use small disposable supported Linux instances only. Te
 
 ## 2. Guided menu acceptance (new in v4.2.1)
 
-On a disposable VM, verify no-argument menu launch with the correct OS/provider, then select 0; verify no new apply log/state/backups and no package or config changes. Select 8, read the guide and exit; select 7 and verify read-only audit. Select 1 and inspect all 22 module entries (Fail2ban/CrowdSec presented together), ensure recommended defaults select only Balanced, and reject the final apply plan. Verify custom defaults are off and skip flags are honored. Then select a suitable subset, take a snapshot and run the acceptance sequence below. Test one optional feature at a time before combining them. Verify a fresh SSH login and actual workload health. Confirm exit 4 is reported as REVIEW rather than failure and that unexpected errors still stop safely.
+On a disposable VM, verify no-argument menu launch with the correct OS/provider, then select 0; verify no new apply log/state/backups and no package or config changes. Select 8, read the guide and exit; select 7 and verify read-only audit. Select 1 and inspect all 24 module entries (Fail2ban/CrowdSec presented together), ensure recommended defaults select only Balanced, and reject the final apply plan. Verify custom defaults are off and skip flags are honored. Then select a suitable subset, take a snapshot and run the acceptance sequence below. Test one optional feature at a time before combining them. Verify a fresh SSH login and actual workload health. Confirm exit 4 is reported as REVIEW rather than failure and that unexpected errors still stop safely.
 
 ## 3. Acceptance sequence (repeat per VM)
 
@@ -68,10 +68,17 @@ v4.2's cached successful APT refresh and skipped identical managed writes are de
 
 ## 6. Suggested GitHub presentation
 
-Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.1 — OCI-first guided hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
+Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.2 — OCI-first personalized hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
 
 A transparent portfolio statement (after you personally run the tests):
 
 > Evolved a standalone Linux VPS hardening automation project into an OCI-first, provider-aware tool with a separated read-only plan/audit path, guarded SSH/firewall changes, configuration backups, provider-specific operator guidance, and reproducible regression tests. Validated controls and recovery behavior in authorized disposable cloud labs; documented limitations and trade-offs.
 
 Replace the last sentence with the exact cloud lab results you have actually completed. Be ready to explain the threat model, trade-offs around remote access, recovery deadlines, cloud-versus-host firewalls, and why test evidence is stronger than a claimed compliance score.
+
+## 7. v4.2.2 account and obsolete-port acceptance (pending)
+
+- On a fresh disposable Ubuntu VM, use key-only SSH and create a new local account using the public key. Confirm actual independent SSH login, password-authenticated sudo, and unchanged original user. Verify invalid/duplicate usernames, invalid keys, and refusal on password-enabled SSH without changing accounts. Inspect managed identity behavior.
+- Attempt account retirement from ubuntu or as root and with ubuntu processes; verify refusal. Log in as the replacement user; expire the original only after verified snapshot, old sessions closed and dependencies reviewed. Verify new access, old login denial and restore prior expiry in lab. Reboot and confirm provider provisioning does not recreate it. On a disposable snapshot test explicit deletion of the expired local account, confirm home remains and review orphaned files; verify snapshot restore.
+- After SSH migration, inspect effective ports and actual listening sockets, review stale local and cloud access separately. For recognized iptables policy use the optional cleanup under the network guard; confirm only exact obsolete rules were removed and persisted, other OCI rules unchanged, IPv4/IPv6 reviewed. Verify refusal for active/listening port, unsupported rules and failed access confirmation; test recovery timer expiry only in lab.
+- Verify Telegram Chat ID hidden prompts do not echo accidentally pasted tokens, failed authentication is not saved, and skipped LUKS reports skipped. Rotate any exposed token separately.

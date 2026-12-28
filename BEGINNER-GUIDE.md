@@ -1,4 +1,4 @@
-# Beginner guide — VPS Hardening v4.2.1
+# Beginner guide — VPS Hardening v4.2.2
 
 This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs, not an antivirus or compliance certification. Cloud provider detection changes the operator instructions; the tool does not access or alter cloud accounts. **Start on a disposable test VPS with a verified recovery console and a restorable backup.**
 
@@ -41,6 +41,14 @@ This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs,
 ## Cloud rules are separate from Linux rules
 
 Read the provider-specific instructions printed by the tool. On OCI, review the VNIC Network Security Groups and subnet Security Lists. On AWS, review the ENI security group and subnet NACL. On Azure, review effective NSG rules. On GCP, review VPC firewall rules and OS Login. Do not change or remove cloud ingress while the old access path remains necessary. Confirm a new independent SSH session before closing an old one. The tool does not change cloud API rules.
+
+## Personalizing your VPS
+
+Use `sudo python3 v4.2-harden.py --modules personalize` after your original key-only SSH setup works. Choose 1, enter a new username and a public key from your own workstation, and choose a strong unique password through Linux `passwd`. Password entry is hidden; SSH password authentication remains disabled. Open a fresh terminal as the new username using your existing private key, and confirm `sudo -k; sudo -v; sudo id -u` prompts for the new account password and returns 0. Do not copy a private key to the server.
+
+After the second session works, leave the old account in place until you have a tested snapshot and confirm no automation or service relies on it. To expire the default Ubuntu user, log in AS the new account, end all `ubuntu` sessions without killing services, and run the personalization module alone; choose 2. Do not expire or remove the active administrator. Expiration retains files. Only after recovery and persistence checks, choose 3 from the replacement account if you really need deletion; it removes the expired account entry but keeps files and home, which may have orphaned UID ownership. Cloud-init or managed identity systems may recreate users. Do not try this on a production host first.
+
+If SSH moved from port 22, check `sudo sshd -T | grep '^port '` and `sudo ss -ltnp`; then inspect both local and cloud firewall rules. An allow rule is not a listening service. On recognized raw iptables policy with a verified new listener, `sudo python3 v4.2-harden.py --modules ssh-cleanup` offers narrow cleanup of exact stale rules under the network checkpoint. It never automatically removes cloud rules or closes a listening port; other policies require manual review. Restrict administrative source CIDRs rather than relying on a random port as authentication. Keep console recovery and a verified new login.
 
 ## After the run
 

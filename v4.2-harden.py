@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2.1
+VPS Hardening Script v4.2.2
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -28,6 +28,7 @@ import fcntl
 import pwd
 import uuid
 import getpass
+import warnings
 import ipaddress
 import json
 import logging
@@ -53,7 +54,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.1"
+SCRIPT_VERSION = "4.2.2"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -135,6 +136,12 @@ EXIT_GENERIC = 1
 EXIT_PREREQ = 2
 EXIT_ROLLBACK = 3
 EXIT_USER_ABORT = 130
+
+@dataclasses.dataclass
+class ModuleOutcome:
+    status: str
+    notifier: Any = None
+
 
 # ---------------------------------------------------------------------------
 # CLI parsing
@@ -307,7 +314,7 @@ class Logger:
     def banner(self) -> None:
         print()
         print(c("╔══════════════════════════════════════════════════════════════════╗", Colour.CYAN))
-        print(c("║              VPS HARDENING SCRIPT  v4.2                          ║", Colour.CYAN))
+        print(c("║" + f"VPS HARDENING SCRIPT  v{SCRIPT_VERSION}".center(66) + "║", Colour.CYAN))
         print(c("║        Provider-aware · Distro-aware · Rollback-safe             ║", Colour.CYAN))
         print(c("╚══════════════════════════════════════════════════════════════════╝", Colour.CYAN))
         print()
@@ -657,6 +664,15 @@ def prompt_input(question: str, *, default: Optional[str] = None,
         if validate is None or validate(value):
             return value
         print(c(f"      {validator_msg}", Colour.RED))
+
+
+def hidden_input(prompt: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt).strip()
+        except getpass.GetPassWarning as exc:
+            raise HardeningError("Hidden terminal input unavailable; refusing to read a credential or key") from exc
 
 
 def require_root() -> None:
@@ -1151,10 +1167,10 @@ class TelegramNotifier:
 
 
 def setup_telegram(runner: CommandRunner, opts: RunOptions,
-                   info: SystemInfo) -> Optional[TelegramNotifier]:
+                   info: SystemInfo) -> ModuleOutcome:
     if opts.skip_telegram:
         log().info_ui("Telegram module skipped by flag.")
-        return TelegramNotifier(None, runner)
+        return ModuleOutcome("skipped / flag", TelegramNotifier(None, runner))
 
     log().section("Module 02 — Telegram notifications (hardened)")
 
@@ -1165,12 +1181,12 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
             notifier = TelegramNotifier(existing, runner)
             if notifier.verify_token():
                 log().ok("Existing Telegram token verified.")
-                return notifier
+                return ModuleOutcome("existing token verified / message delivery not tested", notifier)
             log().warn_ui("Existing token failed verification. Reconfigure.")
 
     if not prompt_yes_no("Set up Telegram notifications now?", default=False):
         log().info_ui("Skipping Telegram setup.")
-        return TelegramNotifier(None, runner)
+        return ModuleOutcome("skipped / existing token review" if existing else "skipped / setup declined", TelegramNotifier(None, runner))
 
     print()
     print(c("  How to create a Telegram bot:", Colour.BOLD))
@@ -1185,16 +1201,16 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
     print()
 
     while True:
-        token = getpass.getpass("Bot token: ").strip()
+        token = hidden_input("Bot token: ")
         if re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", token):
             break
         print(c("      Invalid token format.", Colour.RED))
 
     while True:
-        chat_id = prompt_input("Chat ID").strip()
+        chat_id = hidden_input("Numeric chat ID (hidden to protect accidental secret paste): ")
         if re.fullmatch(r"-?\d+", chat_id):
             break
-        print(c("      Chat ID must be numeric.", Colour.RED))
+        print(c("      Chat ID must be numeric. If you accidentally exposed a bot token elsewhere, rotate it via BotFather.", Colour.RED))
 
     cfg = TelegramConfig(
         token=token,
@@ -1206,8 +1222,8 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
 
     if not notifier.verify_token():
         log().err_ui("Token verification failed (getMe).")
-        if not prompt_yes_no("Save anyway?", default=False):
-            return TelegramNotifier(None, runner)
+        log().warn_ui("Unverified token not saved; verify the token and connectivity before retrying.")
+        return ModuleOutcome("failed verification / not saved", TelegramNotifier(None, runner))
     else:
         log().ok("Telegram token verified.")
 
@@ -1216,12 +1232,14 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
 
     if notifier.test():
         log().ok("Test message delivered.")
+        status = "token and test message verified"
     else:
         log().warn_ui("Test message failed — check token and chat ID.")
+        status = "token verified / message delivery review"
 
     # Deploy the read-only bot daemon and systemd unit
     deploy_readonly_bot(runner, cfg)
-    return notifier
+    return ModuleOutcome(status, notifier)
 
 
 def deploy_readonly_bot(runner: CommandRunner, cfg: TelegramConfig) -> None:
@@ -1524,6 +1542,20 @@ def admin_source_cidr() -> Optional[str]:
     except (IndexError, ValueError):
         return None
 
+def choose_admin_source() -> Optional[str]:
+    detected = admin_source_cidr()
+    print("  Administrative CIDR: allow only a trusted source (one IPv4 address ends in /32, one IPv6 address /128).")
+    if detected:
+        print(f"  Current SSH client suggests {detected}; confirm it is a suitable stable source.")
+    source = prompt_input("Administrative source CIDR", default=detected, validate=valid_cidr)
+    network = ipaddress.ip_network(source, strict=False)
+    if network.prefixlen == 0:
+        log().warn_ui("This allows every address in that IP family. A non-default port does not replace access control.")
+        if not prompt_yes_no("Explicitly accept unrestricted host SSH access (cloud firewall is separate)?", default=False):
+            raise HardeningError("Unrestricted SSH CIDR was not confirmed; no change applied")
+    return str(network)
+
+
 def open_host_port(runner: CommandRunner, bm: BackupManager, info: SystemInfo,
                    port: str, proto: str = "tcp", source: Optional[str] = None) -> None:
     if not str(port).isdigit() or not 1 <= int(port) <= 65535 or proto not in ("tcp", "udp"):
@@ -1679,7 +1711,7 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     if key_only is not None and re.search(r"^authenticationmethods .*keyboard-interactive", before, re.M):
         raise HardeningError("Existing MFA detected; keep authentication unchanged or review manually")
     if new_port != old_port:
-        source = admin_source_cidr() or prompt_input("Administrative source CIDR for the new SSH port", validate=valid_cidr)
+        source = choose_admin_source()
         open_host_port(runner, backup(), info, new_port, source=source)
     apply_sshd_dropin(new_port, password_auth=key_only, allow_root=root_allowed)
     if not sshd_test(runner):
@@ -1714,6 +1746,105 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     log().ok(f"Operator confirmed independent SSH access on TCP/{new_port}. Old firewall rules are retained for review.")
     # SSH_CONNECTION describes the old connection; keep new effective port in run state.
     opts._ssh_port = new_port
+
+
+
+def listening_ports(output: str) -> set[str]:
+    """Parse ss -H -ltn, local endpoint only (not the remote endpoint)."""
+    ports = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0] == "LISTEN":
+            match = re.search(r":(\d+)$", fields[3])
+            if match:
+                ports.add(match.group(1))
+    return ports
+
+
+def simple_tcp_allow(line: str, port: str) -> Optional[list[str]]:
+    """Only an exact unconditional or source-scoped single TCP ACCEPT INPUT rule.
+    Reject jumps, ranges, multiport, negation, interfaces, comments and unknown matches.
+    """
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        return None
+    if tokens[:2] != ["-A", "INPUT"]:
+        return None
+    args = tokens[2:]
+    seen = set(); idx = 0
+    while idx < len(args):
+        if idx + 1 >= len(args):
+            return None
+        key, value = args[idx:idx+2]; idx += 2
+        item = (key, value) if key == "-m" else key
+        if item in seen:
+            return None
+        seen.add(item)
+        if key == "-p" and value == "tcp": pass
+        elif key == "--dport" and value == port: pass
+        elif key == "-j" and value == "ACCEPT": pass
+        elif key == "-m" and value in ("tcp", "state", "conntrack"): pass
+        elif key in ("--state", "--ctstate") and value == "NEW": pass
+        elif key == "-s" and valid_cidr(value): pass
+        else: return None
+    if not {"-p", "--dport", "-j"} <= seen:
+        return None
+    if ("-m", "state") in seen and "--state" not in seen: return None
+    if ("-m", "conntrack") in seen and "--ctstate" not in seen: return None
+    return tokens[1:]
+
+
+def cleanup_old_ssh(runner: CommandRunner, info: SystemInfo, active_port: str) -> str:
+    log().section("Retire stale SSH firewall allow rules — optional")
+    print("  An allow rule is not a listening SSH service. Old cloud rules are manual; never close the active access path.")
+    old = prompt_input("Previous SSH port to review", default="22", validate=lambda x:x.isdigit() and 1<=int(x)<=65535)
+    if old == active_port:
+        log().warn_ui("Requested port is the active admin port; no rule removed.")
+        return "skipped / active port"
+    cfg = runner.run(["sshd","-T"]).stdout
+    effective = set(re.findall(r"^port (\d+)$",cfg,re.M))
+    live = listening_ports(runner.run(["ss","-H","-ltn"]).stdout)
+    print("  Effective sshd port(s): " + (", ".join(sorted(effective)) or "unknown"))
+    if active_port not in effective or active_port not in live or old in effective or old in live:
+        log().warn_ui("Old port still configured/listening, or new SSH listener cannot be verified. No automatic removal; check ssh.socket and other services from the console.")
+        return "review / active or unverified listener"
+    if firewall_kind(runner,info) != "iptables":
+        log().warn_ui("Automatic stale-rule retirement limited to recognized raw iptables policy; review UFW/nftables/custom rules manually.")
+        return "review / unsupported firewall cleanup"
+    candidates=[]
+    for binary, path in (("iptables",IPTABLES_RULES_V4),("ip6tables",pathlib.Path("/etc/iptables/rules.v6"))):
+        if not runner.exists(binary): continue
+        result=runner.run([binary,"-S","INPUT"],check=False)
+        if not result.ok:
+            log().warn_ui(f"{binary} rules could not be inspected; review manually.")
+            continue
+        for line in result.stdout.splitlines():
+            rule=simple_tcp_allow(line,old)
+            if rule is not None:
+                if path.is_file() and not path.is_symlink(): candidates.append((binary,path,rule))
+                else: log().warn_ui(f"{binary} has no verified existing persistence file; retain rule for manual review.")
+    if not candidates:
+        log().info_ui("No exact stale allow rule suitable for automatic removal; broader policies and cloud rules still require review.")
+        return "review / no eligible stale rule"
+    print("  Exact candidate rules (other rules are retained):")
+    for binary,path,rule in candidates: print("    " + binary + " " + shlex.join(rule))
+    if not prompt_yes_no(f"Confirm a separate working SSH login on TCP/{active_port} and remove only these exact rules for TCP/{old}?",default=False):
+        return "skipped / cleanup declined"
+    for binary,path,rule in candidates:
+        runner.run([binary,"-D",*rule])
+    for binary,path in set((b,p) for b,p,_ in candidates):
+        data=runner.run([binary+"-save"]).stdout
+        if not data.strip(): raise HardeningError("Firewall persistence output empty")
+        atomic_write(path,data.rstrip()+"\n",0o600)
+    for binary,path,rule in candidates:
+        if runner.run([binary,"-C",*rule],check=False).returncode != 1:
+            raise HardeningError("Absence of matching stale rule was not verified; recovery required")
+    if not prompt_yes_no(f"Open one more new SSH session on TCP/{active_port}. Did login and sudo succeed?",default=False):
+        raise HardeningError("Connectivity after stale-rule removal not confirmed")
+    print_cloud_guidance(info,[(f"tcp/{active_port}","current SSH")])
+    print(f"  After verifying console and new access, inspect provider firewall rules for TCP/{old}; remove only obsolete ingress. Broad or other rules may still permit traffic.")
+    return "specific stale rules removed / cloud review required"
 
 
 # ---------------------------------------------------------------------------
@@ -1752,10 +1883,7 @@ def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         # Ensure package is installed before NetworkGuard is armed by the orchestrator.
         if not runner.exists("ufw"):
             raise HardeningError("Install UFW before running the network module")
-        source = admin_source_cidr()
-        if not source:
-            source = prompt_input("Administrative source CIDR (IPv4/IPv6)",
-                                  validate=lambda v: valid_cidr(v), validator_msg="Valid IPv4/IPv6 CIDR required")
+        source = choose_admin_source()
         runner.run(["ufw", "allow", "from", source, "to", "any", "port", ssh_port, "proto", "tcp"])
         runner.run(["ufw", "default", "deny", "incoming"])
         runner.run(["ufw", "default", "allow", "outgoing"])
@@ -1787,6 +1915,156 @@ def valid_cidr(value: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+
+def valid_personal_username(name: str) -> bool:
+    return bool(re.fullmatch(r"[a-z][a-z0-9_-]{0,30}",name)) and name not in {"root","ubuntu","daemon","nobody","admin","vpsbot"}
+
+
+def local_account(name: str):
+    # Do not modify identities resolved exclusively via LDAP or external NSS.
+    if not any(line.split(":",1)[0] == name for line in pathlib.Path("/etc/passwd").read_text().splitlines()):
+        return None
+    try: return pwd.getpwnam(name)
+    except KeyError: return None
+
+
+def public_key_line(value: str) -> bool:
+    parts=value.strip().split()
+    allowed={"ssh-ed25519","ssh-rsa","ecdsa-sha2-nistp256","ecdsa-sha2-nistp384","ecdsa-sha2-nistp521","sk-ssh-ed25519@openssh.com","sk-ecdsa-sha2-nistp256@openssh.com"}
+    return len(parts)>=2 and parts[0] in allowed and bool(re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",parts[1])) and "\n" not in value and "\r" not in value and len(value)<=16384
+
+
+def verify_new_admin(runner: CommandRunner, name: str, port: str) -> bool:
+    print(f"  On your OWN computer, open a NEW session using your SSH key: ssh -p {port} {name}@<VPS-address>")
+    print("  In that new session run: whoami; sudo -k; sudo -v; sudo id -u")
+    print("  Check the username is the personal account, sudo asks for its password, and id prints 0. Keep the original session open.")
+    return prompt_yes_no("Did the independent SSH login and password-authenticated sudo succeed?",default=False)
+
+
+def install_new_admin_key(home: pathlib.Path, account, key: str) -> None:
+    # Use directory FDs and no-follow opens to avoid writes via user-controlled symlinks.
+    dflags=os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    home_fd=os.open(home,dflags)
+    try:
+        if os.fstat(home_fd).st_uid!=account.pw_uid: raise HardeningError("Unexpected home ownership")
+        try: os.mkdir(".ssh",mode=0o700,dir_fd=home_fd)
+        except FileExistsError as exc: raise HardeningError("Unexpected .ssh in skeleton; no key overwritten") from exc
+        folder_fd=os.open(".ssh",dflags,dir_fd=home_fd)
+        try:
+            fd=os.open("authorized_keys",os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=folder_fd)
+            with os.fdopen(fd,"w") as stream:
+                stream.write(key+"\n");stream.flush();os.fsync(stream.fileno());os.fchown(stream.fileno(),account.pw_uid,account.pw_gid)
+            os.fchown(folder_fd,account.pw_uid,account.pw_gid)
+        finally: os.close(folder_fd)
+    finally: os.close(home_fd)
+
+
+def require_key_only_ssh(runner: CommandRunner, user: Optional[str] = None) -> None:
+    args=["sshd","-T"]
+    if user:
+        source=admin_source_cidr() or "127.0.0.1/32"
+        addr=str(ipaddress.ip_network(source,strict=False).network_address)
+        args += ["-C",f"user={user},host=localhost,addr={addr}"]
+    cfg=runner.run(args).stdout
+    settings=dict(line.split(None,1) for line in cfg.splitlines() if len(line.split(None,1))==2)
+    if settings.get("passwordauthentication")!="no" or settings.get("kbdinteractiveauthentication")!="no" or settings.get("pubkeyauthentication")!="yes":
+        raise HardeningError("Key-only SSH was not verified in effective configuration. Review SSH policy first; the tool will not create a remotely password-accessible admin.")
+
+
+def create_personal_admin(runner: CommandRunner, port: str) -> ModuleOutcome:
+    require_key_only_ssh(runner)
+    print("  Create a separate non-root sudo user; the existing account remains unchanged.")
+    print("  Set a unique strong LOCAL password for sudo/console. SSH key-only remains unchanged. Never copy a private key into the VPS.")
+    name=prompt_input("New personal Linux username",validate=valid_personal_username,validator_msg="Use a lowercase personal name (letters, digits, _ or -); not root or a reserved account.")
+    try: pwd.getpwnam(name)
+    except KeyError: pass
+    else: return ModuleOutcome("review / account already exists; no password or key overwritten")
+    home=pathlib.Path("/home")/name
+    if home.exists() or home.is_symlink(): return ModuleOutcome("review / home already exists; refusing to overwrite")
+    parent=home.parent
+    if parent.is_symlink() or parent.stat().st_uid!=0 or parent.stat().st_mode & 0o022: raise HardeningError("Unsafe /home directory")
+    print("  Paste ONE PUBLIC SSH key (for example the contents of your workstation's id_ed25519.pub). Do not paste the private key.")
+    key=hidden_input("Public key (input hidden to prevent accidental secret echo): ")
+    if not public_key_line(key): raise HardeningError("Invalid public key line; no account created")
+    with tempfile.TemporaryDirectory() as tmp:
+        test=pathlib.Path(tmp)/"key.pub";test.write_text(key+"\n")
+        if not runner.run(["ssh-keygen","-l","-f",str(test)],check=False).ok: raise HardeningError("OpenSSH could not parse the public key; no account created")
+    if not prompt_yes_no(f"Create new local sudo administrator '{name}'? Existing accounts remain unchanged.",default=False): return ModuleOutcome("skipped / no account created")
+    # Account-database changes are not restored by generic file rollback.
+    runner.run(["useradd","--create-home","--home-dir",str(home),"--shell","/bin/bash","--user-group","--groups","sudo","--",name])
+    account=local_account(name)
+    if account is None or account.pw_uid<1000 or pathlib.Path(account.pw_dir)!=home or home.is_symlink() or home.stat().st_uid!=account.pw_uid:
+        raise HardeningError("Created account requires manual inspection; existing admin unchanged")
+    # Newly created account is not yet usable via a password; refuse unfamiliar skeleton contents.
+    require_key_only_ssh(runner,name)
+    install_new_admin_key(home,account,key)
+    print("  Enter a strong unique password twice in the system passwd prompt. It is not printed, passed as an argument or written to the tool log.")
+    runner.run(["passwd",name],capture=False,timeout=300)
+    if not verify_new_admin(runner,name,port):
+        log().warn_ui("New account created but access not verified; original account retained. Use console to troubleshoot.")
+        return ModuleOutcome("created / independent login pending")
+    log().ok("Personal administrator login and sudo confirmed; original account retained.")
+    print("  To retire ubuntu later, SSH in AS the new personal user, exit all ubuntu sessions, confirm a snapshot and run --modules personalize again.")
+    return ModuleOutcome("personal administrator verified by operator")
+
+
+def old_account_expiry(name: str) -> str:
+    for line in pathlib.Path("/etc/shadow").read_text().splitlines():
+        fields=line.split(":")
+        if fields[0]==name and len(fields)>=8:
+            value=fields[7]
+            if not value or value.isdigit(): return value
+    raise HardeningError("Local account expiration could not be determined")
+
+
+def retire_ubuntu(runner: CommandRunner, opts: RunOptions, info: SystemInfo, port: str, *, delete: bool=False) -> ModuleOutcome:
+    if info.os_id!="ubuntu" or opts.modules!="personalize":
+        raise HardeningError("Retirement is supported only for the local ubuntu account on Ubuntu, in a separate --modules personalize run")
+    caller=os.environ.get("SUDO_USER","")
+    operator=local_account(caller) if caller else None
+    old=local_account("ubuntu")
+    if not old: return ModuleOutcome("skipped / local ubuntu account not present")
+    if not operator or caller in ("root","ubuntu") or operator.pw_uid<1000 or old.pw_uid<1000 or operator.pw_uid==old.pw_uid:
+        raise HardeningError("Log in directly as the verified replacement non-root sudo user first; never retire your current account")
+    if "sudo" not in runner.run(["id","-nG",caller]).stdout.split(): raise HardeningError("Replacement user must be a local sudo administrator")
+    # Require a real configured SSH login path and ensure old user has no processes; never force logouts.
+    if "usepam yes" not in runner.run(["sshd","-T"]).stdout.splitlines(): raise HardeningError("PAM account expiration is not verified; review managed SSH identity manually")
+    procs=runner.run(["ps","-u","ubuntu","-o","pid="],check=False)
+    if procs.returncode not in (0,1) or procs.stdout.strip(): raise HardeningError("ubuntu still has running processes or could not be inspected; close its sessions and review services first")
+    if not verify_new_admin(runner,caller,port): return ModuleOutcome("skipped / replacement admin access not confirmed")
+    expiry=old_account_expiry("ubuntu")
+    if not prompt_yes_no("Reviewed cloud-init, scheduled tasks, service accounts, owned files, sudoers and snapshot recovery?",default=False): return ModuleOutcome("skipped / dependency review not confirmed")
+    if delete:
+        if not expiry or int(expiry)>int(time.time()//86400): raise HardeningError("Expire ubuntu first, verify replacement login and reboot/persistence before removing the account")
+        print("  Removal is irreversible without recovery; home and files are retained, but numeric ownership and dependencies need manual review. UID reuse can expose orphaned files.")
+        typed=prompt_input("Type REMOVE ubuntu to confirm deletion (no home deletion)")
+        if typed!="REMOVE ubuntu": return ModuleOutcome("skipped / deletion not confirmed")
+        runner.run(["userdel","ubuntu"])
+        if local_account("ubuntu") is not None: raise HardeningError("Default account still exists; verify locally")
+        confirmed=verify_new_admin(runner,caller,port)
+        return ModuleOutcome("ubuntu account removed / home retained / cloud-init review" if confirmed else "ubuntu account removed / replacement login pending / use console")
+    if expiry and int(expiry)<=int(time.time()//86400): return ModuleOutcome("already expired / ubuntu account retained")
+    if not prompt_yes_no("Expire local ubuntu account now (home retained, no password reset)?",default=False): return ModuleOutcome("skipped / expiry declined")
+    runner.run(["chage","-E","1","ubuntu"])
+    backup().register_undo("restore previous ubuntu expiration",lambda:runner.run(["chage","-E",expiry or "-1","ubuntu"]))
+    if old_account_expiry("ubuntu")!="1": raise HardeningError("Account expiration could not be verified")
+    if not verify_new_admin(runner,caller,port): raise HardeningError("Replacement access was not confirmed after expiration; restoring old expiry")
+    print("  ubuntu expired, not deleted. Verify reboot, services and backup restore before selecting the removal option in a new run.")
+    return ModuleOutcome("ubuntu account expired / operator verified replacement")
+
+
+def personalize_vps(runner: CommandRunner, opts: RunOptions, info: SystemInfo, port: str) -> ModuleOutcome:
+    log().section("VPS personalization — local administrator accounts")
+    print("  1. Create a personal sudo user with SSH public key and local password")
+    print("  2. Expire the local default ubuntu account (reversible, separate run from replacement user)")
+    print("  3. Remove an already expired ubuntu account (separate run, retains home/files)")
+    print("  0. Skip account changes")
+    choice=selection_prompt("Personalization choice",("0","1","2","3"),"0")
+    if choice=="1": return create_personal_admin(runner,port)
+    if choice in ("2","3"): return retire_ubuntu(runner,opts,info,port,delete=choice=="3")
+    return ModuleOutcome("skipped / no account changes")
 
 
 # ---------------------------------------------------------------------------
@@ -2416,7 +2694,7 @@ def setup_luks(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     print("Native volume encryption is recommended for provider-managed boot storage. Guest LUKS has a separate threat model.")
     print("v4.2 does not format existing disks, edit fstab/crypttab automatically, or touch a root filesystem.")
     if not prompt_yes_no("Create a NEW encrypted file-backed lab volume only (manual unlock/mount)?", default=False):
-        return
+        return ModuleOutcome("skipped / no volume created")
     install_cryptsetup(runner)
     image = STATE_DIR_DEFAULT / "cryptloop.img"
     image.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -2683,7 +2961,7 @@ def configure_rkhunter(runner: CommandRunner) -> None:
     log().step("Updating rkhunter signatures")
     runner.run(["rkhunter", "--update", "--nocolors"], check=False, timeout=300)
 
-    log().step("Writing rkhunter baseline (--propupd)")
+    log().info_ui("Trusted rkhunter baseline refresh is manual; no automatic --propupd.")
     log().warn_ui("Baseline refresh requires manual review of a known-clean host; not performed automatically.")
 
 
@@ -3480,6 +3758,8 @@ EXIT_PARTIAL = 5
 MODULES = {
     "ssh": "Validate and harden effective SSH settings; verify independent login",
     "firewall": "Preserve OCI/other existing host firewall; optionally initialize UFW",
+    "ssh-cleanup": "Optional guarded cleanup of exact obsolete raw SSH firewall allows; never closes active listeners",
+    "personalize": "Optional local sudo user creation and staged retirement of default Ubuntu user",
     "sysctl": "Apply portable kernel settings (no cloud routing changes)",
     "fail2ban": "Install and validate SSH intrusion prevention",
     "updates": "Enable unattended security updates; no automatic reboot by default",
@@ -3530,6 +3810,8 @@ def selected_modules(opts: RunOptions) -> list[str]:
 BEGINNER_MODULES = {
     "ssh": "Protect remote login. Keep your current port unless necessary; confirm a second key-based sudo login before disabling passwords or root access.",
     "firewall": "Limit unwanted incoming connections. Keep OCI's existing rules; cloud firewall and host firewall are separate, and required ports must work on both.",
+    "ssh-cleanup": "Check whether the previous SSH port still listens. Only exact obsolete iptables allows can be removed with a fresh-login confirmation; cloud rules remain manual.",
+    "personalize": "Create a personal local sudo user with an SSH public key and a strong sudo password. Keep remote password login disabled. Retire ubuntu only in a later standalone run from the verified new account.",
     "sysctl": "Apply conservative Linux kernel protection settings; no provider routing changes.",
     "fail2ban": "Temporarily block repeated failed SSH logins. Prefer it for a small VPS; do not combine with CrowdSec in this tool.",
     "updates": "Install and schedule security updates, without automatic reboot. Review pending updates and maintenance windows.",
@@ -3566,6 +3848,8 @@ def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
     print("  8. PASS means a check observed the expected setting; REVIEW/UNKNOWN/MANUAL require your attention. An exit code 4 is a review, not necessarily a crash.")
     print("  9. Check saved state with: sudo python3 v4.2-harden.py --status")
     print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
+    print("  11. Personalize via --modules personalize: create a new local sudo administrator with a public key and password, verify a second login, then retire ubuntu in a later standalone run. Never retire your current account.")
+    print("  12. A stale TCP/22 firewall allow is different from a listener. Review with --modules ssh-cleanup only after new access works; cloud firewall edits remain manual.")
     print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
     if info is not None:
         print_cloud_guidance(info)
@@ -3700,6 +3984,15 @@ def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
     ):
         value = values.get(field)
         add(name, "PASS" if value in accepted else "REVIEW" if value else "UNKNOWN", value or "Effective configuration unavailable")
+    effective_ports = re.findall(r"^port (\d+)$",cfg,re.M)
+    ss_result = runner.run(["ss","-H","-ltn"],check=False) if runner.exists("ss") else CommandResult([],127)
+    live = listening_ports(ss_result.stdout) if ss_result.ok else set()
+    port_status = "UNKNOWN" if not effective_ports or not ss_result.ok else "REVIEW" if not set(effective_ports)<=live or ("22" in live and "22" not in effective_ports) else "PASS"
+    add("SSH configured/listening ports",port_status,"sshd: " + (", ".join(effective_ports) or "unknown") + "; TCP/22 listener: " + ("present" if "22" in live else "absent" if ss_result.ok else "unknown"))
+    if effective_ports and "22" not in effective_ports and runner.exists("iptables"):
+        old_rules=runner.run(["iptables","-S","INPUT"],check=False)
+        if old_rules.ok and any(simple_tcp_allow(line,"22") for line in old_rules.stdout.splitlines()):
+            add("Legacy TCP/22 IPv4 allow","REVIEW","Exact INPUT allow remains; not proof of external reachability. Review ssh-cleanup.")
     kind = firewall_kind(runner, info)
     # Raw rules do not prove the desired effective policy or upstream access.
     add("Host firewall", "PASS" if kind == "ufw" else "REVIEW",
@@ -3956,17 +4249,18 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         raise
     try:
         _NETWORK_GUARD = guard
-        for name in ("ssh", "firewall"):
+        for name in ("ssh", "firewall", "ssh-cleanup"):
             if name not in chosen:
                 continue
             started = time.monotonic()
             if name == "ssh":
                 harden_ssh(runner, opts, info, notifier)
                 ssh_port = getattr(opts, "_ssh_port", ssh_port)
-            else:
+            elif name == "firewall":
                 configure_ufw(runner, opts, info, ssh_port, notifier)
+            status = cleanup_old_ssh(runner,info,ssh_port) if name == "ssh-cleanup" else "operator-confirmed / review"
             guard.ensure_active()
-            results.append({"module":name, "status":"operator-confirmed / review", "seconds":round(time.monotonic()-started,2)})
+            results.append({"module":name, "status":status, "seconds":round(time.monotonic()-started,2)})
         guard.confirm()
     except BaseException:
         _NETWORK_GUARD = None
@@ -3982,7 +4276,7 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
 
 
 def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemInfo,
-               port: str, notifier: TelegramNotifier) -> Optional[TelegramNotifier]:
+               port: str, notifier: TelegramNotifier) -> Any:
     simple = {
         "sysctl": harden_kernel_sysctl, "updates": setup_auto_updates, "apparmor": setup_apparmor,
         "livepatch": setup_livepatch, "luks": setup_luks, "aide": setup_aide,
@@ -3993,8 +4287,10 @@ def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemI
                  "wireguard": setup_wireguard, "geoip": setup_geoip}
     if name == "telegram":
         return setup_telegram(runner, opts, info)
+    if name == "personalize":
+        return personalize_vps(runner, opts, info, port)
     if name in simple:
-        simple[name](runner, opts, info, notifier)
+        return simple[name](runner, opts, info, notifier)
     elif name in with_port:
         with_port[name](runner, opts, info, port, notifier)
     elif name in ("totp", "fwknop"):
@@ -4079,11 +4375,11 @@ def main(argv: Sequence[str]) -> int:
                 return code
             notifier = TelegramNotifier(None, runner)
             port = current_ssh_port(runner)
-            if {"ssh", "firewall"} & set(chosen):
+            if {"ssh", "firewall", "ssh-cleanup"} & set(chosen):
                 port, network_results = _run_network(runner, opts, info, chosen, notifier)
                 results.extend(network_results)
             for index, name in enumerate(chosen, start=1):
-                if name in ("ssh", "firewall"):
+                if name in ("ssh", "firewall", "ssh-cleanup"):
                     continue
                 print(f"\n  [{index}/{len(chosen)}] {name.upper()}")
                 started = time.monotonic()
@@ -4096,10 +4392,14 @@ def main(argv: Sequence[str]) -> int:
                 try:
                     log().section("Module: " + name)
                     result = run_module(name, runner, opts, info, port, notifier)
-                    if isinstance(result, TelegramNotifier):
+                    status = "guidance only" if name in GUIDANCE_ONLY else "returned; verify"
+                    if isinstance(result, ModuleOutcome):
+                        status=result.status
+                        if isinstance(result.notifier,TelegramNotifier): notifier=result.notifier
+                    elif isinstance(result, TelegramNotifier):
                         notifier = result
                     bm.commit()
-                    results.append({"module":name,"status":"guidance only" if name in ("fwknop","totp","livepatch","remote-syslog") else "returned; verify",
+                    results.append({"module":name,"status":status,
                                     "seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)})
                 except BaseException:
                     bm.rollback()
@@ -4113,7 +4413,7 @@ def main(argv: Sequence[str]) -> int:
             report["command_count"] = runner.command_count
             report["reboot_required"] = REBOOT_REQUIRED_FILE.exists()
             report["note"] = "Review is required for unknown or unverified controls. No cloud-side API changes were made."
-            if any(c["status"] in ("REVIEW", "UNKNOWN") for c in report["checks"]):
+            if any(c["status"] in ("REVIEW", "UNKNOWN") for c in report["checks"]) or any("review" in r["status"] or "failed" in r["status"] or "pending" in r["status"] for r in results):
                 code = EXIT_FINDINGS
             emit_report(report, opts)
             print(f"  Selected modules processed: {len(results)}/{len(chosen)} (includes skipped and guidance-only entries).")

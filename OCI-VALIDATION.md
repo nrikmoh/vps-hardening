@@ -1,0 +1,23 @@
+# OCI initial validation — v4.2.1 RC1
+
+User-reported authorized test VM, Ubuntu 24.04.5 LTS x86_64 on Oracle Cloud Infrastructure, 28 December 2026. This is sanitized observed evidence, not a certification, independent audit or validation of v4.2.2. No addresses, credentials, usernames, keys or raw logs are included.
+
+| Control | Observed result | Qualification |
+| --- | --- | --- |
+| CI | 6 successful checks on Python 3.8, 3.10, 3.12 | v4.2.1, not new release |
+| Provider discovery | OCI via cloud-init cloud-id | observed |
+| Guided menu | 13 selected entries processed in one run | includes skip/failure/guidance |
+| SSH | Operator confirmed separate login and network checkpoint committed; password, root and empty-password auth checks passed | recovery failure case and reboot not tested |
+| Kernel | 10 supported sysctl values verified by module; four audited values passed | observed |
+| Host firewall | raw iptables policy retained with REVIEW | exact legacy-rule cleanup, IPv6, persistence and cloud rules pending |
+| Fail2ban | active; sshd jail responding; zero attempts/bans observed | actual ban test pending |
+| AppArmor | active; existing enforcement retained | workload-specific profiles pending |
+| Security updates | timer enabled | effective update origins and reboot persistence pending |
+| Auditd | active, 48 rules loaded; audit status enabled, lost 0, backlog 0 | observed at one time |
+| WireGuard | service active and interface reported up | independent peer handshake and route tests pending |
+| Telegram | verification failed; token not saved in trial | credential handling fix in next version; no token included |
+| LUKS | creation prompt declined | not validated |
+| TOTP | guidance only | not validated |
+| Rootkit / Lynis | scheduled | scan findings not collected |
+
+No external cloud firewall or IAM policy was automatically validated. User should review admin source CIDRs, remove only obsolete access paths after fresh-login verification and never share private keys or bot tokens. New v4.2.2 personalization and cleanup controls are not live-qualified. Complete VALIDATION.md before a stable release.

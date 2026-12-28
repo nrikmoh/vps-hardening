@@ -33,6 +33,23 @@ test_network_guard_arms_and_commits_with_independent_helper (test_hardening.Modu
 test_raw_custom_input_policy_not_treated_as_unconditional_deny (test_hardening.ModuleRegressionTests.test_raw_custom_input_policy_not_treated_as_unconditional_deny) ... ok
 test_ssh_retains_existing_root_and_identity_settings (test_hardening.ModuleRegressionTests.test_ssh_retains_existing_root_and_identity_settings) ... ok
 test_virtualbox_is_not_oci (test_hardening.ModuleRegressionTests.test_virtualbox_is_not_oci) ... ok
+test_admin_setup_requires_effective_key_only_ssh (test_hardening.PersonalizationAndCleanupTests.test_admin_setup_requires_effective_key_only_ssh) ... ok
+test_cleanup_refuses_if_old_listener_exists (test_hardening.PersonalizationAndCleanupTests.test_cleanup_refuses_if_old_listener_exists) ... ok
+test_cleanup_refuses_to_remove_current_port (test_hardening.PersonalizationAndCleanupTests.test_cleanup_refuses_to_remove_current_port) ... ok
+test_cleanup_removes_only_exact_rule_and_persists (test_hardening.PersonalizationAndCleanupTests.test_cleanup_removes_only_exact_rule_and_persists) ... ok
+test_delete_refuses_unexpired_account (test_hardening.PersonalizationAndCleanupTests.test_delete_refuses_unexpired_account) ... ok
+test_hidden_prompt_refuses_echo_fallback (test_hardening.PersonalizationAndCleanupTests.test_hidden_prompt_refuses_echo_fallback) ... ok
+test_key_install_is_private_and_refuses_overwrite (test_hardening.PersonalizationAndCleanupTests.test_key_install_is_private_and_refuses_overwrite) ... ok
+test_key_install_refuses_existing_symlink (test_hardening.PersonalizationAndCleanupTests.test_key_install_refuses_existing_symlink) ... ok
+test_luks_declined_reported_as_skipped (test_hardening.PersonalizationAndCleanupTests.test_luks_declined_reported_as_skipped) ... ok
+test_new_modules_not_in_default_profiles (test_hardening.PersonalizationAndCleanupTests.test_new_modules_not_in_default_profiles) ... ok
+test_old_ssh_rule_parser_limits_exact_single_port_allow (test_hardening.PersonalizationAndCleanupTests.test_old_ssh_rule_parser_limits_exact_single_port_allow) ... ok
+test_retire_refuses_combined_run (test_hardening.PersonalizationAndCleanupTests.test_retire_refuses_combined_run) ... ok
+test_retire_refuses_current_ubuntu_operator (test_hardening.PersonalizationAndCleanupTests.test_retire_refuses_current_ubuntu_operator) ... ok
+test_retire_refuses_running_default_user_process (test_hardening.PersonalizationAndCleanupTests.test_retire_refuses_running_default_user_process) ... ok
+test_telegram_failed_verification_is_not_saved (test_hardening.PersonalizationAndCleanupTests.test_telegram_failed_verification_is_not_saved) ... ok
+test_unrestricted_cidr_needs_extra_consent (test_hardening.PersonalizationAndCleanupTests.test_unrestricted_cidr_needs_extra_consent) ... ok
+test_username_and_key_validation (test_hardening.PersonalizationAndCleanupTests.test_username_and_key_validation) ... ok
 test_assume_yes_apply_rejected (test_hardening.PlanningTests.test_assume_yes_apply_rejected) ... ok
 test_audit_unknown_is_not_pass (test_hardening.PlanningTests.test_audit_unknown_is_not_pass) ... ok
 test_balanced_excludes_experimental (test_hardening.PlanningTests.test_balanced_excludes_experimental) ... ok
@@ -60,6 +77,6 @@ test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source
 test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
 
 ----------------------------------------------------------------------
-Ran 60 tests in 1.638s
+Ran 77 tests in 1.446s
 
 OK
