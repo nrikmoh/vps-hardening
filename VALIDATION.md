@@ -1,6 +1,6 @@
 # Validation and portfolio evidence
 
-The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
+The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. That evidence does not qualify the new v4.2.1 build or optional modules. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
 
 ## 1. Cloud acceptance matrix
 
@@ -17,7 +17,11 @@ Start with Oracle Cloud; use small disposable supported Linux instances only. Te
 | GEN-01 | Generic or other VPS | Debian 12 | x86_64 | Pending |
 | DOCKER-01 | VM with existing workloads | Ubuntu 24.04 | x86_64 | Pending |
 
-## 2. Acceptance sequence (repeat per VM)
+## 2. Guided menu acceptance (new in v4.2.1)
+
+On a disposable VM, verify no-argument menu launch with the correct OS/provider, then select 0; verify no new apply log/state/backups and no package or config changes. Select 8, read the guide and exit; select 7 and verify read-only audit. Select 1 and inspect all 22 module entries (Fail2ban/CrowdSec presented together), ensure recommended defaults select only Balanced, and reject the final apply plan. Verify custom defaults are off and skip flags are honored. Then select a suitable subset, take a snapshot and run the acceptance sequence below. Test one optional feature at a time before combining them. Verify a fresh SSH login and actual workload health. Confirm exit 4 is reported as REVIEW rather than failure and that unexpected errors still stop safely.
+
+## 3. Acceptance sequence (repeat per VM)
 
 1. Record provider, region/class (redact personal identifiers), OS release, architecture, SSH activation mode and actual firewall backend.
 2. Confirm serial/console access and take a restorable snapshot. Verify a second independent SSH session and sudo access.
@@ -33,7 +37,7 @@ Start with Oracle Cloud; use small disposable supported Linux instances only. Te
 12. For Docker: check published ports from the authorized second machine, preserve daemon settings and test existing workloads before/after any restart.
 13. Test optional modules individually with separate disposable snapshots, including AIDE baseline retention and LUKS new-image key enrollment. Do not combine experiments prematurely.
 
-## 3. Evidence table template (fill with real data)
+## 4. Evidence table template (fill with real data)
 
 | Test ID | Commit SHA | OS / arch / provider | Precondition | Expected result | Observed result | Artifact | Pass / Fail |
 |---|---|---|---|---|---|---|---|
@@ -48,7 +52,7 @@ Start with Oracle Cloud; use small disposable supported Linux instances only. Te
 
 Use `git rev-parse HEAD` after committing the release in your repository, and record the exact SHA used for each trial. Use test-run screenshots only after reviewing them for secrets, IPs, usernames, private hostnames, tenant IDs, and recovery credentials.
 
-## 4. Measure performance rather than invent improvements
+## 5. Measure performance rather than invent improvements
 
 Record for v4.1 and v4.2 on comparable fresh disposable snapshots, with identical packages/modules and OS:
 
@@ -62,9 +66,9 @@ Record for v4.1 and v4.2 on comparable fresh disposable snapshots, with identica
 
 v4.2's cached successful APT refresh and skipped identical managed writes are demonstrated with local tests. No end-to-end benchmark has been run.
 
-## 5. Suggested GitHub presentation
+## 6. Suggested GitHub presentation
 
-Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.0 — OCI-first provider-aware hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
+Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.1 — OCI-first guided hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
 
 A transparent portfolio statement (after you personally run the tests):
 

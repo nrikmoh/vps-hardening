@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2
+VPS Hardening Script v4.2.1
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -53,7 +53,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.0"
+SCRIPT_VERSION = "4.2.1"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -159,20 +159,25 @@ class RunOptions:
     list_modules: bool = False
     report_format: str = "text"
     allow_untested_os: bool = False
+    beginner_guide: bool = False
+    interactive_menu: bool = False
+    guided: bool = False
 
 
 def parse_args(argv: Sequence[str]) -> RunOptions:
     parser = argparse.ArgumentParser(
         prog="v4.2-harden.py", description=f"{SCRIPT_NAME} v{SCRIPT_VERSION} — OCI-first",
-        epilog="Default apply is interactive. --dry-run, --audit-only and --status never apply changes.")
+        epilog="Run without a profile or module list for the interactive menu. Read-only modes never apply changes.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Read-only inventory and module plan")
     mode.add_argument("--audit-only", action="store_true", help="Read-only host posture checks")
     mode.add_argument("--status", action="store_true", help="Read previous run state (no changes)")
     mode.add_argument("--list-modules", action="store_true")
+    mode.add_argument("--beginner-guide", action="store_true", help="Print beginner instructions without changing the host")
     parser.add_argument("--provider", choices=["auto"] + [p.value for p in Provider], default="auto",
                         help="Override provider detection (guidance only)")
-    parser.add_argument("--profile", choices=["minimal", "balanced", "maximum", "docker", "custom"], default="balanced")
+    parser.add_argument("--profile", choices=["guided", "minimal", "balanced", "maximum", "docker", "custom"],
+                        help="Explicit profile; guided asks about every module. Read-only plan defaults to balanced.")
     parser.add_argument("--modules", help="Comma-separated explicit module selection; overrides profile")
     parser.add_argument("--report-format", choices=["text", "json"], default="text",
                         help="Output format for read-only modes")
@@ -183,9 +188,16 @@ def parse_args(argv: Sequence[str]) -> RunOptions:
     parser.add_argument("--assume-yes", action="store_true", help="Deprecated; refused for apply")
     parser.add_argument("--version", action="version", version=f"{SCRIPT_NAME} v{SCRIPT_VERSION}")
     ns = parser.parse_args(argv)
-    if ns.assume_yes and not (ns.dry_run or ns.audit_only or ns.status or ns.list_modules):
+    read_only = ns.dry_run or ns.audit_only or ns.status or ns.list_modules or ns.beginner_guide
+    ns.interactive_menu = not read_only and ns.profile is None and ns.modules is None
+    ns.guided = ns.profile == "guided"
+    if ns.guided and (read_only or ns.modules is not None):
+        parser.error("--profile guided is an interactive apply wizard; use --list-modules or --dry-run --profile balanced to inspect without applying.")
+    if ns.profile is None or ns.guided:
+        ns.profile = "balanced"
+    if ns.assume_yes and not read_only:
         parser.error("--assume-yes is no longer accepted for apply; safety confirmations are mandatory.")
-    if ns.report_format == "json" and not (ns.dry_run or ns.audit_only or ns.status or ns.list_modules):
+    if ns.report_format == "json" and (not read_only or ns.beginner_guide):
         parser.error("--report-format json is supported in read-only modes; apply saves JSON state.")
     return RunOptions(**vars(ns))
 # ---------------------------------------------------------------------------
@@ -3513,6 +3525,140 @@ def selected_modules(opts: RunOptions) -> list[str]:
     return [name for name in MODULES if name in chosen]
 
 
+# Beginner guidance is separate from module execution; selection does not install,
+# write, restart or enable anything. Each existing module's safety checks remain.
+BEGINNER_MODULES = {
+    "ssh": "Protect remote login. Keep your current port unless necessary; confirm a second key-based sudo login before disabling passwords or root access.",
+    "firewall": "Limit unwanted incoming connections. Keep OCI's existing rules; cloud firewall and host firewall are separate, and required ports must work on both.",
+    "sysctl": "Apply conservative Linux kernel protection settings; no provider routing changes.",
+    "fail2ban": "Temporarily block repeated failed SSH logins. Prefer it for a small VPS; do not combine with CrowdSec in this tool.",
+    "updates": "Install and schedule security updates, without automatic reboot. Review pending updates and maintenance windows.",
+    "apparmor": "Inspect Linux application confinement and preserve existing profiles. No blanket enforcement of new profiles.",
+    "telegram": "Optional alerts to a Telegram account. Requires a bot token/chat ID; keep them private and never paste them into public logs.",
+    "crowdsec": "Alternative intrusion prevention using trusted packages. Choose instead of Fail2ban; existing engines must be reviewed separately.",
+    "livepatch": "Ubuntu live kernel patching information only. Requires a suitable Ubuntu Pro subscription; no subscription is attached by this script.",
+    "wireguard": "Experimental private VPN. Adds network configuration; use a separate lab snapshot and check allowed cloud ports and routes.",
+    "fwknop": "Single-packet authorization information only; automatic access restrictions are disabled in this release.",
+    "totp": "Time-based two-factor SSH login information only; automatic system-wide PAM changes are disabled to protect access.",
+    "luks": "Experimental encryption of a NEW lab file image only, never existing disks. Save recovery keys separately; losing them may lose access to data.",
+    "auditd": "Record security-related system activity. Logs consume disk space; review existing rules and retention.",
+    "rootkit": "Optional rootkit detection tools. False positives are possible; do not treat a scanner result as proof of a clean system.",
+    "remote-syslog": "Example configuration for sending logs to an external server; no transmission is activated. Requires a trusted receiver and TLS review.",
+    "lynis": "Audit host configuration and schedule checks. Results are recommendations, not a compliance certificate.",
+    "geoip": "Experimental manual geographic policy example, not activated. Geographic blocking can affect legitimate users and is not an authentication control.",
+    "secrets": "Optional SOPS/age tools for protecting configuration secrets. Review trusted package availability and key backups.",
+    "docker": "Review running containers and optional log rotation. Only useful with Docker installed; restarting Docker can interrupt workloads.",
+    "openscap": "Optional compliance-oriented scan. Can take time and memory; a scan does not certify compliance.",
+    "aide": "Create or preserve a file integrity baseline after other modules. Initialize only on a known-clean host; can take significant time and storage.",
+}
+GUIDANCE_ONLY = {"livepatch", "fwknop", "totp", "remote-syslog"}
+
+
+def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
+    print("\nBEGINNER GUIDE — Read before applying any hardening")
+    print("  1. This tool modifies Linux security settings; it is not an antivirus or compliance certificate.")
+    print("  2. Use a disposable lab VPS first. Create a restorable snapshot and verify the provider console.")
+    print("  3. Keep your first SSH session open. Test a second independent SSH login using a non-root sudo user and your existing key.")
+    print("  4. A cloud firewall controls traffic outside the VPS; the host firewall controls traffic inside it. Both must allow required services.")
+    print("  5. Keep your current SSH port unless you have a specific reason to change it. Do not remove existing cloud access rules until the new path works.")
+    print("  6. Choose Balanced for a small VPS or guided selection to review each feature. Optional scanners may consume disk, CPU and RAM.")
+    print("  7. A default-no prompt protects you from accidental changes. Selecting a module is a plan, not permission to bypass later confirmations.")
+    print("  8. PASS means a check observed the expected setting; REVIEW/UNKNOWN/MANUAL require your attention. An exit code 4 is a review, not necessarily a crash.")
+    print("  9. Check saved state with: sudo python3 v4.2-harden.py --status")
+    print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
+    print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
+    if info is not None:
+        print_cloud_guidance(info)
+    print()
+
+
+def selection_prompt(question: str, choices: Sequence[str], default: str) -> str:
+    """Unlike general input helpers, EOF must never choose an apply option."""
+    while True:
+        try:
+            value = input(f"  {question} [{default}]: ").strip().lower() or default
+        except EOFError as exc:
+            raise HardeningError("Input closed; no hardening plan was applied.") from exc
+        if value in choices:
+            return value
+        print("  Choose one of: " + ", ".join(choices))
+
+
+def guided_modules(opts: RunOptions, info: SystemInfo, *, recommended: bool = True) -> list[str]:
+    """Offer all modules, with one mutually exclusive intrusion-engine choice."""
+    print("\nFULL GUIDED MODULE SELECTION" if recommended else "\nCUSTOM MODULE SELECTION")
+    print("  Press Enter for the displayed default; y = include, n = skip.")
+    print("  This only builds a plan. You can cancel before any apply step. For existing hardened servers, skip controls you do not want to repeat.")
+    selected = []
+    baseline = set(PROFILES["balanced"]) if recommended else set()
+    for name in MODULES:
+        if name == "crowdsec":
+            continue  # offered together with Fail2ban in one exclusive choice
+        if name == "fail2ban":
+            print("\n  Intrusion prevention (choose just one):")
+            print("    1 — Fail2ban: " + BEGINNER_MODULES["fail2ban"])
+            print("    2 — CrowdSec: " + BEGINNER_MODULES["crowdsec"])
+            print("    0 — Skip / keep existing configuration. This selector never uninstalls an existing engine.")
+            engine = selection_prompt("Choice", ("0", "1", "2"), "1" if recommended else "0")
+            if engine != "0":
+                selected.append("fail2ban" if engine == "1" else "crowdsec")
+            continue
+        label = "GUIDANCE ONLY" if name in GUIDANCE_ONLY else "EXPERIMENTAL — LAB ONLY" if name in EXPERIMENTAL else "RECOMMENDED BASELINE" if name in baseline else "OPTIONAL"
+        print(f"\n  {name.upper()} [{label}]")
+        print("    " + BEGINNER_MODULES[name])
+        if name in SKIP_FLAGS and getattr(opts, "skip_" + name):
+            print("    Skipped by your CLI option.")
+            continue
+        if name == "docker" and not info.has_docker:
+            print("    Docker was not detected; this module would not install it.")
+        if name == "firewall" and info.is_oracle:
+            print("    OCI detected: retain provider-supplied iptables; check the VNIC NSG and subnet security list separately.")
+        if prompt_yes_no(f"Include {name} in this run?", default=name in baseline):
+            selected.append(name)
+    opts.modules = ",".join(selected)
+    opts.profile = "custom"
+    return selected_modules(opts)
+
+
+def interactive_plan(opts: RunOptions) -> bool:
+    """Return False for a clean cancellation. No logger, lock or writes here."""
+    global _DRY_RUN
+    previous = _DRY_RUN
+    try:
+        _DRY_RUN = True
+        info = select_provider(gather_system_info(ReadOnlyRunner()), opts)
+    finally:
+        _DRY_RUN = previous
+    print(f"\nVPS HARDENING {SCRIPT_VERSION} — Guided setup")
+    print(f"  System: {info.os_pretty_name} | {info.arch}")
+    print_cloud_guidance(info)
+    if opts.guided:
+        return bool(guided_modules(opts, info))
+    while True:
+        print("\n  1. Full interactive hardening — review every module (recommended for learning)")
+        print("  2. Minimal — small core baseline")
+        print("  3. Balanced — recommended baseline for most small VPSs")
+        print("  4. Maximum — balanced plus auditd, Lynis and AIDE")
+        print("  5. Docker — workload-aware baseline")
+        print("  6. Custom — select desired modules; all off initially")
+        print("  7. Read-only security audit")
+        print("  8. Beginner guide (no changes)")
+        print("  0. Exit without applying anything")
+        choice = selection_prompt("Select mode", tuple(str(n) for n in range(9)), "0")
+        if choice == "0":
+            return False
+        if choice == "8":
+            print_beginner_guide(info)
+            continue
+        if choice == "7":
+            opts.audit_only = True
+            return True
+        if choice in ("1", "6"):
+            return bool(guided_modules(opts, info, recommended=choice == "1"))
+        opts.profile = {"2":"minimal", "3":"balanced", "4":"maximum", "5":"docker"}[choice]
+        return True
+
+
 class ReadOnlyRunner(CommandRunner):
     """Allow-listed inspection commands; never returns simulated successful changes."""
     def run(self, argv: Sequence[str], **kwargs) -> CommandResult:
@@ -3867,6 +4013,20 @@ def main(argv: Sequence[str]) -> int:
     global GLOBAL_LOG, BACKUP, _DRY_RUN, _ASSUME_YES
     opts = parse_args(argv)
     _DRY_RUN = _ASSUME_YES = False
+    if opts.beginner_guide:
+        print_beginner_guide()
+        return EXIT_OK
+    if opts.interactive_menu or opts.guided:
+        if os.geteuid() != 0 or not sys.stdin.isatty():
+            print("The interactive menu requires sudo and a terminal. Use --beginner-guide, --dry-run or --audit-only for read-only help.", file=sys.stderr)
+            return EXIT_PREREQ
+        try:
+            if not interactive_plan(opts):
+                print("No modules selected; no hardening changes applied.")
+                return EXIT_OK
+        except (HardeningError, KeyboardInterrupt) as exc:
+            print(f"Cancelled before apply: {exc}", file=sys.stderr)
+            return EXIT_USER_ABORT
     try:
         chosen = selected_modules(opts)
     except HardeningError as e:
@@ -3909,8 +4069,11 @@ def main(argv: Sequence[str]) -> int:
             info = preflight(runner, opts)
             report.update(provider=info.provider.value, provider_evidence=info.provider_evidence,
                           os=info.os_pretty_name, architecture=info.arch)
-            print("Selected modules: " + ", ".join(chosen))
+            print(f"Selected {len(chosen)} module(s): " + ", ".join(chosen))
+            for name in chosen:
+                print(f"  {name}: {MODULES[name]}")
             print("Only the selected modules run. Optional/lab modules can change services and are not VM-tested.")
+            print("Some modules ask additional questions during apply. Guidance-only entries will not activate the feature.")
             if not prompt_yes_no("Proceed with this plan? Package installation is not reversible by configuration rollback.", default=False):
                 code = EXIT_USER_ABORT
                 return code
@@ -3919,9 +4082,10 @@ def main(argv: Sequence[str]) -> int:
             if {"ssh", "firewall"} & set(chosen):
                 port, network_results = _run_network(runner, opts, info, chosen, notifier)
                 results.extend(network_results)
-            for name in chosen:
+            for index, name in enumerate(chosen, start=1):
                 if name in ("ssh", "firewall"):
                     continue
+                print(f"\n  [{index}/{len(chosen)}] {name.upper()}")
                 started = time.monotonic()
                 if name in EXPERIMENTAL:
                     print(f"EXPERIMENTAL: {MODULES[name]}. Take a disposable VM snapshot first.")
@@ -3952,6 +4116,9 @@ def main(argv: Sequence[str]) -> int:
             if any(c["status"] in ("REVIEW", "UNKNOWN") for c in report["checks"]):
                 code = EXIT_FINDINGS
             emit_report(report, opts)
+            print(f"  Selected modules processed: {len(results)}/{len(chosen)} (includes skipped and guidance-only entries).")
+            if code == EXIT_FINDINGS:
+                print("  Run completed with review findings. REVIEW is not a crash; check the listed controls before claiming hardening is complete.")
             print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
         except KeyboardInterrupt:
             log().warn_ui("Interrupted; completed checkpoints remain committed. Inspect the console and backups.")

@@ -134,6 +134,77 @@ class PlanningTests(Base):
         self.assertEqual(result[0]["status"],"UNKNOWN")
 
 
+class GuidedMenuTests(Base):
+    def test_no_args_opens_menu_but_read_only_and_explicit_bypass(self):
+        self.assertTrue(h.parse_args([]).interactive_menu)
+        self.assertTrue(h.parse_args(["--provider", "oracle"]).interactive_menu)
+        for argv in (["--dry-run"], ["--audit-only"], ["--status"], ["--list-modules"],
+                     ["--beginner-guide"], ["--profile", "balanced"], ["--modules", "sysctl"]):
+            with self.subTest(argv=argv):
+                self.assertFalse(h.parse_args(argv).interactive_menu)
+        self.assertTrue(h.parse_args(["--profile", "guided"]).guided)
+        self.assertEqual(h.parse_args(["--dry-run"]).profile, "balanced")
+
+    def test_guided_rejects_conflicting_read_only_and_module_flags(self):
+        for argv in (["--profile", "guided", "--dry-run"], ["--profile", "guided", "--modules", "ssh"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                h.parse_args(argv)
+
+    def test_every_module_has_beginner_explanation(self):
+        self.assertEqual(set(h.BEGINNER_MODULES), set(h.MODULES))
+        self.assertEqual(h.GUIDANCE_ONLY, {"livepatch", "fwknop", "totp", "remote-syslog"})
+
+    def test_enter_defaults_to_balanced_without_experimental_modules(self):
+        opts=h.RunOptions()
+        with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+            chosen=h.guided_modules(opts,h.SystemInfo(provider=h.Provider.ORACLE,is_oracle=True))
+        self.assertEqual(chosen,list(h.PROFILES["balanced"]))
+        self.assertFalse(set(chosen)&h.EXPERIMENTAL)
+
+    def test_custom_defaults_to_no_modules(self):
+        with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+            chosen=h.guided_modules(h.RunOptions(),h.SystemInfo(),recommended=False)
+        self.assertEqual(chosen,[])
+
+    def test_full_selection_excludes_conflicting_intrusion_engine_and_aide_last(self):
+        with mock.patch.object(h,"prompt_yes_no",return_value=True),              mock.patch.object(h,"selection_prompt",return_value="2"), contextlib.redirect_stdout(io.StringIO()):
+            chosen=h.guided_modules(h.RunOptions(),h.SystemInfo())
+        self.assertEqual(set(chosen),set(h.MODULES)-{"fail2ban"})
+        self.assertEqual(chosen[-1],"aide")
+
+    def test_respects_cli_skip_flags(self):
+        opts=h.RunOptions(skip_wireguard=True,skip_luks=True,skip_telegram=True,skip_docker=True,skip_geoip=True)
+        with mock.patch.object(h,"prompt_yes_no",return_value=True),              mock.patch.object(h,"selection_prompt",return_value="1"), contextlib.redirect_stdout(io.StringIO()):
+            chosen=h.guided_modules(opts,h.SystemInfo())
+        self.assertFalse(set(chosen)&h.SKIP_FLAGS)
+
+    def test_menu_exit_never_creates_logger_lock_or_apply_state(self):
+        with mock.patch.object(h.os,"geteuid",return_value=0), mock.patch.object(h.sys.stdin,"isatty",return_value=True),              mock.patch.object(h,"gather_system_info",return_value=h.SystemInfo()), mock.patch("builtins.input",return_value="0"),              mock.patch.object(h,"Logger",side_effect=AssertionError("logger created")),              mock.patch.object(h,"save_run_state",side_effect=AssertionError("state written")),              mock.patch.object(h,"run_module",side_effect=AssertionError("module invoked")), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(h.main([]),0)
+
+    def test_menu_eof_aborts_before_apply(self):
+        with mock.patch.object(h.os,"geteuid",return_value=0), mock.patch.object(h.sys.stdin,"isatty",return_value=True),              mock.patch.object(h,"gather_system_info",return_value=h.SystemInfo()), mock.patch("builtins.input",side_effect=EOFError),              mock.patch.object(h,"Logger",side_effect=AssertionError("logger created")),              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(h.main([]),h.EXIT_USER_ABORT)
+
+    def test_menu_audit_remains_read_only(self):
+        with mock.patch.object(h.os,"geteuid",return_value=0), mock.patch.object(h.sys.stdin,"isatty",return_value=True),              mock.patch.object(h,"gather_system_info",return_value=h.SystemInfo()), mock.patch("builtins.input",return_value="7"),              mock.patch.object(h,"Logger",side_effect=AssertionError("logger created")),              mock.patch.object(h,"audit_posture",return_value=[]), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(h.main([]),0)
+        self.assertIn("Read-only observations",out.getvalue())
+
+    def test_profiles_remain_accessible_in_menu(self):
+        for number, profile in [("2","minimal"),("3","balanced"),("4","maximum"),("5","docker")]:
+            opts=h.RunOptions(interactive_menu=True)
+            with self.subTest(profile=profile), mock.patch.object(h,"gather_system_info",return_value=h.SystemInfo()),                  mock.patch("builtins.input",return_value=number), contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(h.interactive_plan(opts))
+                self.assertEqual(h.selected_modules(opts),list(h.PROFILES[profile]))
+
+    def test_guide_is_read_only_and_explains_review(self):
+        with mock.patch.object(h,"Logger",side_effect=AssertionError("logger created")),              mock.patch.object(h,"save_run_state",side_effect=AssertionError("state written")),              contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(h.main(["--beginner-guide"]),0)
+        self.assertIn("exit code 4",out.getvalue())
+        self.assertIn("second independent SSH login",out.getvalue())
+
+
 class BackupTests(Base):
     def test_first_snapshot_wins_and_restore_mode(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -14,6 +14,18 @@ test_active_ufw_first (test_hardening.FirewallTests.test_active_ufw_first) ... o
 test_admin_cidr_ipv6 (test_hardening.FirewallTests.test_admin_cidr_ipv6) ... ok
 test_cidr (test_hardening.FirewallTests.test_cidr) ... ok
 test_oci_preserves_raw_policy (test_hardening.FirewallTests.test_oci_preserves_raw_policy) ... ok
+test_custom_defaults_to_no_modules (test_hardening.GuidedMenuTests.test_custom_defaults_to_no_modules) ... ok
+test_enter_defaults_to_balanced_without_experimental_modules (test_hardening.GuidedMenuTests.test_enter_defaults_to_balanced_without_experimental_modules) ... ok
+test_every_module_has_beginner_explanation (test_hardening.GuidedMenuTests.test_every_module_has_beginner_explanation) ... ok
+test_full_selection_excludes_conflicting_intrusion_engine_and_aide_last (test_hardening.GuidedMenuTests.test_full_selection_excludes_conflicting_intrusion_engine_and_aide_last) ... ok
+test_guide_is_read_only_and_explains_review (test_hardening.GuidedMenuTests.test_guide_is_read_only_and_explains_review) ... ok
+test_guided_rejects_conflicting_read_only_and_module_flags (test_hardening.GuidedMenuTests.test_guided_rejects_conflicting_read_only_and_module_flags) ... ok
+test_menu_audit_remains_read_only (test_hardening.GuidedMenuTests.test_menu_audit_remains_read_only) ... ok
+test_menu_eof_aborts_before_apply (test_hardening.GuidedMenuTests.test_menu_eof_aborts_before_apply) ... ok
+test_menu_exit_never_creates_logger_lock_or_apply_state (test_hardening.GuidedMenuTests.test_menu_exit_never_creates_logger_lock_or_apply_state) ... ok
+test_no_args_opens_menu_but_read_only_and_explicit_bypass (test_hardening.GuidedMenuTests.test_no_args_opens_menu_but_read_only_and_explicit_bypass) ... ok
+test_profiles_remain_accessible_in_menu (test_hardening.GuidedMenuTests.test_profiles_remain_accessible_in_menu) ... ok
+test_respects_cli_skip_flags (test_hardening.GuidedMenuTests.test_respects_cli_skip_flags) ... ok
 test_aide_existing_baseline_is_not_deleted (test_hardening.ModuleRegressionTests.test_aide_existing_baseline_is_not_deleted) ... ok
 test_docker_merge_preserves_existing_fields (test_hardening.ModuleRegressionTests.test_docker_merge_preserves_existing_fields) ... ok
 test_luks_key_is_enrolled_and_tested (test_hardening.ModuleRegressionTests.test_luks_key_is_enrolled_and_tested) ... ok
@@ -48,6 +60,6 @@ test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source
 test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
 
 ----------------------------------------------------------------------
-Ran 48 tests in 1.270s
+Ran 60 tests in 1.638s
 
 OK
