@@ -1,4 +1,4 @@
-# Beginner guide — VPS Hardening v4.2.2
+# Beginner guide — VPS Hardening v4.2.4
 
 This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs, not an antivirus or compliance certification. Cloud provider detection changes the operator instructions; the tool does not access or alter cloud accounts. **Start on a disposable test VPS with a verified recovery console and a restorable backup.**
 
@@ -33,8 +33,9 @@ This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs,
 | AppArmor | Application confinement | Inspect existing profiles. Do not force new profiles onto workloads blindly. |
 | Auditd, Lynis, AIDE, rootkit scanners, OpenSCAP | Logging, assessment and integrity tools | Optional; use a clean baseline and adequate CPU, RAM and disk. Findings do not prove compliance. |
 | Telegram | Notification integration | Optional; protect bot credentials. |
-| WireGuard / LUKS / GeoIP | VPN, new lab encryption image, manual geographic-policy example | Experimental; test on a separate disposable lab VM. LUKS is not automatic encryption of an existing VPS disk. |
-| TOTP, SPA, Livepatch, remote syslog | MFA, packet authorization, live patching, log forwarding | Guidance-only in this candidate; remote syslog may generate an example but does not activate transmission. |
+| WireGuard / LUKS | VPN, new lab encryption image | Experimental; test on a separate disposable lab VM. LUKS is not automatic encryption of an existing VPS disk. |
+| Shared memory, temporary mounts, unused protocols, core limits, sudo policy | Selected older Bash controls | Explicit opt-in, lab-only. Each uses actual verification; read COMPARISON.md. Never select blindly. |
+| TOTP, SPA, Livepatch, remote syslog, GeoIP, legacy-review | Advanced access, privacy and service controls | Manual/guidance-only; remote syslog may generate a disabled example but does not activate transmission. |
 | Docker | Container configuration and inspection | Only when Docker exists; review published ports and schedule any restart. |
 | SOPS/age | Configuration secret encryption tools | Optional; backup keys safely. |
 
@@ -44,11 +45,22 @@ Read the provider-specific instructions printed by the tool. On OCI, review the 
 
 ## Personalizing your VPS
 
-Use `sudo python3 v4.2-harden.py --modules personalize` after your original key-only SSH setup works. Choose 1, enter a new username and a public key from your own workstation, and choose a strong unique password through Linux `passwd`. Password entry is hidden; SSH password authentication remains disabled. Open a fresh terminal as the new username using your existing private key, and confirm `sudo -k; sudo -v; sudo id -u` prompts for the new account password and returns 0. Do not copy a private key to the server.
+Use `sudo python3 v4.2-harden.py --modules personalize` after your original key-only SSH setup works. Choose 1 and enter your preferred username. If the script detects your existing eligible local public key, select its fingerprint; no new key generation or paste is necessary. For an already configured personal sudo user with eligible keys, it skips key and password changes. If no eligible key is found, supply the public key (.pub) from your own workstation; managed or restricted keys need separate manual review. For a new user, choose a strong unique password through Linux `passwd`. Password entry is hidden; SSH password authentication remains disabled. Open a fresh terminal as the new username using your existing private key, and confirm `sudo -k; sudo -v; sudo id -u` prompts for the new account password and returns 0. Do not copy a private key to the server.
 
 After the second session works, leave the old account in place until you have a tested snapshot and confirm no automation or service relies on it. To expire the default Ubuntu user, log in AS the new account, end all `ubuntu` sessions without killing services, and run the personalization module alone; choose 2. Do not expire or remove the active administrator. Expiration retains files. Only after recovery and persistence checks, choose 3 from the replacement account if you really need deletion; it removes the expired account entry but keeps files and home, which may have orphaned UID ownership. Cloud-init or managed identity systems may recreate users. Do not try this on a production host first.
 
-If SSH moved from port 22, check `sudo sshd -T | grep '^port '` and `sudo ss -ltnp`; then inspect both local and cloud firewall rules. An allow rule is not a listening service. On recognized raw iptables policy with a verified new listener, `sudo python3 v4.2-harden.py --modules ssh-cleanup` offers narrow cleanup of exact stale rules under the network checkpoint. It never automatically removes cloud rules or closes a listening port; other policies require manual review. Restrict administrative source CIDRs rather than relying on a random port as authentication. Keep console recovery and a verified new login.
+During a port change the script now requires the old port to stop listening and the new port to be configured and listening before it commits. It offers optional narrow old-rule cleanup. If SSH moved from port 22 in an earlier run, check `sudo sshd -T | grep '^port '` and `sudo ss -ltnp`; then inspect both local and cloud firewall rules. An allow rule is not a listening service. On recognized raw iptables policy with a verified new listener, `sudo python3 v4.2-harden.py --modules ssh-cleanup` offers narrow cleanup of exact stale rules under the network checkpoint. It never automatically removes cloud rules or closes a listening port; other policies require manual review. Restrict administrative source CIDRs rather than relying on a random port as authentication. Keep console recovery and a verified new login.
+
+From your Windows PowerShell, substitute your actual VPS address and new SSH port:
+
+```powershell
+$Vps = "YOUR_VPS_ADDRESS"
+$NewPort = 29872 # Example only; use your selected port
+Test-NetConnection -ComputerName $Vps -Port 22 -InformationLevel Quiet
+Test-NetConnection -ComputerName $Vps -Port $NewPort -InformationLevel Quiet
+```
+
+Expected: the old port returns False and the new returns True. Also open a new SSH session and verify sudo. Enter the observed result when the script asks; if not tested, select 0. If the old port still responds, investigate host and provider rules; if the new port is unreachable, select the recovery option and use the verified console as needed. A False result tests only this client/network path. Replace 22 with your actual previous port if different.
 
 ## After the run
 
@@ -59,7 +71,8 @@ sudo python3 v4.2-harden.py --audit-only
 
 - **PASS**: the expected setting was observed by a check.
 - **REVIEW / UNKNOWN / MANUAL**: investigate before claiming security or provider compliance.
-- **Guidance only / skipped / returned; verify**: not proof a feature is active. Read the module log and verify the service.
+- **VERIFIED**: the scoped changes passed the displayed checks. **PRESERVED**: existing settings retained, not newly changed. **OPERATOR**: you confirmed a separate action. **SKIPPED/MANUAL**: not applied. **FAILED/NOT_RUN**: failed or not reached. Check the individual evidence rows rather than treating a processed menu choice as a success.
+- Each apply writes a separate root-only JSON evidence record in `/var/lib/vps-hardening/runs/`. Use `--status` for the most recent run. Sanitize host identifiers before sharing.
 - Exit code **4** is review findings, not necessarily an interrupted run. Exit **5** indicates a partial or failed apply. See README for the complete exit-code and recovery explanation.
 
 If SSH fails, don't close your existing terminal. The network recovery timer attempts to restore its tracked changes if not confirmed; use your tested provider console and snapshot if recovery is incomplete. Do not assume file backups reverse package installation, cloud rules, arbitrary native firewall state or workload changes. Report only sanitized test evidence.

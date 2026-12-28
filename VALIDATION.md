@@ -1,6 +1,6 @@
 # Validation and portfolio evidence
 
-The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. The v4.2.1 live menu and services were subsequently exercised on OCI; see OCI-VALIDATION.md. The v4.2.2 build and its new mutation paths have not been live-tested. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
+The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. The v4.2.1 live menu and services were subsequently exercised on OCI; see OCI-VALIDATION.md. The user reported six successful v4.2.2 PR #3 CI checks. The v4.2.4 candidate and v4.2.2's new account/cleanup mutation paths have not been live-tested. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.
 
 ## 1. Cloud acceptance matrix
 
@@ -19,7 +19,7 @@ Start with Oracle Cloud; use small disposable supported Linux instances only. Te
 
 ## 2. Guided menu acceptance (new in v4.2.1)
 
-On a disposable VM, verify no-argument menu launch with the correct OS/provider, then select 0; verify no new apply log/state/backups and no package or config changes. Select 8, read the guide and exit; select 7 and verify read-only audit. Select 1 and inspect all 24 module entries (Fail2ban/CrowdSec presented together), ensure recommended defaults select only Balanced, and reject the final apply plan. Verify custom defaults are off and skip flags are honored. Then select a suitable subset, take a snapshot and run the acceptance sequence below. Test one optional feature at a time before combining them. Verify a fresh SSH login and actual workload health. Confirm exit 4 is reported as REVIEW rather than failure and that unexpected errors still stop safely.
+On a disposable VM, verify no-argument menu launch with the correct OS/provider, then select 0; verify no new apply log/state/backups and no package or config changes. Select 8, read the guide and exit; select 7 and verify read-only audit. Select 1 and inspect all 30 module entries (Fail2ban/CrowdSec presented together), ensure recommended defaults select only Balanced, and reject the final apply plan. Verify custom defaults are off and skip flags are honored. Then select a suitable subset, take a snapshot and run the acceptance sequence below. Test one optional feature at a time before combining them. Verify a fresh SSH login and actual workload health. Confirm exit 4 is reported as REVIEW rather than failure and that unexpected errors still stop safely.
 
 ## 3. Acceptance sequence (repeat per VM)
 
@@ -68,7 +68,7 @@ v4.2's cached successful APT refresh and skipped identical managed writes are de
 
 ## 6. Suggested GitHub presentation
 
-Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.2 — OCI-first personalized hardening (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
+Use the README as the technical overview, the workflow result as reproducible unit-test evidence, and the completed matrix as cloud-lab evidence. Create a GitHub Release titled **v4.2.4 — Verification-first integration (release candidate)** only after reviewing the diff and running the workflow. Promote to a stable version only when the applicable VM acceptance cases pass.
 
 A transparent portfolio statement (after you personally run the tests):
 
@@ -82,3 +82,21 @@ Replace the last sentence with the exact cloud lab results you have actually com
 - Attempt account retirement from ubuntu or as root and with ubuntu processes; verify refusal. Log in as the replacement user; expire the original only after verified snapshot, old sessions closed and dependencies reviewed. Verify new access, old login denial and restore prior expiry in lab. Reboot and confirm provider provisioning does not recreate it. On a disposable snapshot test explicit deletion of the expired local account, confirm home remains and review orphaned files; verify snapshot restore.
 - After SSH migration, inspect effective ports and actual listening sockets, review stale local and cloud access separately. For recognized iptables policy use the optional cleanup under the network guard; confirm only exact obsolete rules were removed and persisted, other OCI rules unchanged, IPv4/IPv6 reviewed. Verify refusal for active/listening port, unsupported rules and failed access confirmation; test recovery timer expiry only in lab.
 - Verify Telegram Chat ID hidden prompts do not echo accidentally pasted tokens, failed authentication is not saved, and skipped LUKS reports skipped. Rotate any exposed token separately.
+
+## 8. Final stabilization acceptance (v4.2.3; pending live tests)
+
+- Migrate on an isolated OCI Ubuntu 24.04 instance with working serial console and snapshot. Verify the old configured port and local socket disappear, new configured port and socket exist, new SSH login and sudo succeed, and stale-rule cleanup leaves unrelated rules unchanged. Repeat for IPv6 if enabled. Verify external connectivity from a separate authorized client before and after manually retiring obsolete OCI ingress; record unknown and reachable cases honestly.
+- Test an old port still listening, a new port not listening, a rejected independent login, and new external port unreachable. Confirm each failed guarded migration aborts and recovery is effective. In a separate disposable snapshot, force deadline expiry during a slow command and check for late writes, recovery receipts, SSH socket/service activation and actual access. Confirm the previous access survives or restore from console/snapshot.
+- Re-run the audit after unrelated module runs and reboot; confirm it rechecks the previous port and retains history without claiming an old external result still holds.
+- Verify a local existing eligible key is offered by fingerprint and a new user receives only the explicitly selected public key. Verify an existing personal sudo user is not modified and its SSH login still works. Test no-key, restricted, symlinked, bad permissions, provider-managed identities and denied login cases; verify no private key copy, key policy weakening or silent overwrite.
+- Re-run the same guided selection and verify service settings and workloads remain healthy. Test password-prompted sudo and retirement/reboot separately on disposable instances; retain the old user until the replacement login and recovery work.
+- Check every selected optional module's reported outcomes against observed services/configuration. Validate provider detection/guidance with AWS, Azure, GCP and generic VPS images in the matrix before promoting broad support claims. Record exact commit, test conditions, results and residual manual controls.
+
+## 9. Verification-first and adopted controls acceptance (v4.2.4; pending)
+
+- On a disposable OCI VM choose Balanced, record every immediate outcome and compare each observation with independent commands (sshd -T, ss, fail2ban-client, sysctl, apt-config dump, systemctl and aa-status). Re-run on the same VM; distinguish changed/verified from preserved settings. Inject a mismatch (lab only) and require FAILED or REVIEW, not VERIFIED. Confirm saved state retains the same checks; verify earlier reports remain separately under runs/.
+- On separate disposable snapshots, select the six additions individually (five mutation modules plus one manual review). Verify existing tmpfs flags with findmnt, fstab exact-entry preservation, runtime-only REVIEW and after-reboot behavior; do not create temporary mounts over existing directories.
+- Verify unused protocol selection with modprobe dry-run and lsmod; confirm loaded/in-use modules are not unloaded and unrelated drivers remain untouched. Check the policy after reboot. Test refusal of unsupported/conflicting module policy.
+- From the current local non-root sudo user, verify the core limits in a new SSH session, and repeat sudo -v after changing per-user caching. Verify NOPASSWD is not silently removed; if repeated prompts do not occur, record REVIEW. Do not change global PAM.
+- Verify AIDE baseline, auditd active loaded watches and cron syntax/run-parts/scheduler. Run scheduled jobs separately; inspect actual output and errors. Verify Telegram test message acceptance; retry an invalid chat ID without replacing working configuration. Verify WireGuard client import on a separate authorized client and actual handshake; never publish private client config.
+- Verify the local updated script on both OCI x86_64 and ARM64 then AWS/Azure/GCP. Record the commit, system image, exact test conditions, screenshots/sanitized JSON and rollback/reboot behavior. Unit tests and read-only smoke are not live proof.

@@ -1,5 +1,21 @@
 # Changelog
 
+## v4.2.4 — verification-first integration candidate
+
+- Compare the user-supplied Bash 2.0/3.1 enhanced versions against v4.2.3; document feature differences and intentional non-porting in COMPARISON.md.
+- Fix discarded port-aware module results. Require explicit outcomes, positive evidence for VERIFIED, downgrade mixed/unknown checks, print per-module outcomes and NOT_RUN selections, and keep independent root-only run reports.
+- Add scoped opt-in shared memory, existing temporary mounts, unused-protocol restrictions, per-user core limits and per-user sudo caching policy; no risky global rewrites.
+- Verify effective APT origins/timers, AppArmor enforcement counts/enablement, Fail2ban runtime, CrowdSec service/API/collection, auditd live watches, local account/key setup, VPN interface/peer, encrypted lab volume, tool key files, scheduled jobs and Docker config/runtime. Fix Lynis cron syntax; new Telegram config saved only after accepted test message. Avoid unverified GeoIP automation.
+- 118 local regression tests (30 additional cases); local read-only plan/audit and actual apt-config parser fixtures passed. No live VPS apply or new GitHub CI yet. See validation gates.
+
+## v4.2.3 — final stabilization candidate
+
+- Require effective configuration and live TCP listener verification before committing an SSH port migration. Offer exact stale host-rule cleanup in the same workflow, prompt for an external client observation, keep cloud changes manual, and record last migration separately from generic run state.
+- Reuse selected validated existing local public keys by fingerprint and retain already configured eligible personal administrators unchanged. Never strip key restrictions or copy private keys.
+- Serialize guarded commands and atomic writes with the independent recovery helper, reserve time for recovery and refuse package changes while the guard is armed. Live fault-injection testing remains required.
+- Report more explicit module outcomes and audit findings; avoid overlapping intrusion engines and unverified service success.
+- 88 local regression tests (11 new). New CI, OCI reboot/rerun/recovery tests, and multi-provider VM acceptance remain pending. Not a stable or certified release.
+
 ## v4.2.2 — account personalization and old SSH rule review (release candidate)
 
 - Add optional `personalize` module: new local sudo user, public key validation and protected password prompt; verify effective key-only SSH and independent access. Separate account expiry and explicitly confirmed removal of the already-expired default Ubuntu account, never the active user; retain home files and reject live processes. Account management is not a general rollback mechanism.

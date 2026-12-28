@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.2
+# VPS Hardening v4.2.4
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.2 release candidate. Previous releases passed GitHub Actions (Python 3.8/3.10/3.12) and a user-reported OCI Ubuntu 24.04 x86_64 trial. The new personalization and stale-rule cleanup modules are local regression-tested only; neither has been exercised on a live VPS. Test on a disposable VM with console and snapshot before use. This is not a certified baseline or multi-cloud qualification. No cloud API rules are modified.
+> **Release status:** v4.2.4 verification-first release candidate. Previous releases passed GitHub Actions (Python 3.8/3.10/3.12) and a user-reported OCI Ubuntu 24.04 x86_64 trial. The updated verification contract, imported Bash controls, personalization and guarded network changes are local regression-tested only; this build has not been applied to a live VPS. Test on a disposable VM with console and snapshot before use. This is not a certified baseline or multi-cloud qualification. No cloud API rules are modified.
 
 ## Quick start — beginners
 
@@ -25,7 +25,44 @@ Select **1 (Full interactive hardening)** to review every available feature in a
 
 The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
 
-## Personalize access safely (new in v4.2.2)
+## Verification-first behavior (v4.2.4)
+
+See [COMPARISON.md](COMPARISON.md) for the source-level comparison with the working Bash 2.0/3.1 enhanced editions, including non-ported risky functionality. The old Python dispatcher discarded some module results; this candidate propagates them and requires an explicit outcome. A VERIFIED module needs at least one positive check and cannot contain an unresolved REVIEW/UNKNOWN/FAILED check. The scoped checks appear immediately and are saved in the run evidence.
+
+| Apply status | Meaning |
+|---|---|
+| VERIFIED | Intended scoped live/application checks succeeded; inspect individual evidence |
+| PRESERVED | Existing observed working setting retained; not newly applied |
+| REVIEW | Missing, conflicting, unsupported or partially verified condition |
+| SKIPPED / MANUAL | Declined or not automatically activated |
+| FAILED / NOT_RUN | Failed stage or stage not reached; earlier committed stages remain |
+| OPERATOR (check label) | Independent human confirmation, not an automated external proof |
+
+Example of a local test result (illustrative, not live VPS evidence):
+
+```text
+[VERIFIED] kernel.randomize_va_space: Live value = 2; managed persistent drop-in written
+[VERIFIED] sysctl: 10/10 kernel settings verified
+```
+
+Read-only audit PASS is a separate current observation; historical VERIFIED output is not proof a setting survived reboot or changed later. Exit 4 can occur even with verified core modules due to manual/review findings. Failures stop apply and unexecuted selections are listed as NOT_RUN.
+
+### Selected controls adopted from the Bash editions
+
+Five additional opt-in mutation modules are shown in the guided menu. Use one at a time on a disposable lab:
+
+```bash
+python3 v4.2-harden.py --dry-run --modules shared-memory,temporary-mounts,unused-protocols,core-limits,sudo-policy
+sudo python3 v4.2-harden.py --modules shared-memory
+```
+
+- `shared-memory`, `temporary-mounts`: protect only existing separate tmpfs mounts. Verify live nodev/nosuid/noexec; validate and read back an existing simple fstab entry when present. Runtime-only protection remains REVIEW until persistence is established. No new mounts, removal of files or /home remounts.
+- `unused-protocols`: individual unused DCCP/SCTP/RDS/TIPC choices, never force-unload; verify modprobe dry-run and not-loaded state.
+- `core-limits`: restrict core dumps for the invoking local sudo user's future PAM sessions; read back the drop-in, verify a separate login shell and ask for an independent SSH observation.
+- `sudo-policy`: per-user sudo timestamp caching change; visudo and matching policy check, followed by independent password-prompt confirmation. NOPASSWD rules are not silently removed.
+- `legacy-review`: manual observations for other legacy controls; never blindly disable services, load global PAM rules, change DNS routing, modify GRUB lockdown, reset firewall, or switch public access to Tailscale-only.
+
+## Personalize access safely
 
 Preview and apply one module on an isolated test VM, with a verified recovery console and snapshot:
 
@@ -34,12 +71,12 @@ python3 v4.2-harden.py --dry-run --modules personalize
 sudo python3 v4.2-harden.py --modules personalize
 ```
 
-- Option 1 creates a **new local non-root sudo administrator**. Supply a valid **public key** (the `.pub` file, never the private key). The script refuses to overwrite accounts or homes and checks effective key-only SSH globally and in the new user's connection context before setting the password with `passwd`. The password is for sudo and console; it does not turn on SSH password login. Review managed identities, other Match contexts and sudo policy. Independently verify the new login and password-prompted sudo in a second terminal. Original administrator remains unchanged even if creation is incomplete. Account creation is not rolled back by generic file backups.
+- Option 1 creates a **new local non-root sudo administrator**. If the current local sudo user has eligible plain public keys in a safely owned standard authorized_keys file, select the existing trusted key by fingerprint (no need to paste or generate one). Otherwise supply a valid **public key** (the `.pub` file, never the private key). Existing personal sudo accounts with verified eligible keys are retained without changing their keys or passwords; confirm independent login and sudo. Restricted keys, symlinked files, provider-managed identity and unknown key policy are not silently copied; review those manually. The script does not copy private keys. The script refuses to overwrite accounts or homes and checks effective key-only SSH globally and in the new user's connection context before setting the password with `passwd`. The password is for sudo and console; it does not turn on SSH password login. Review managed identities, other Match contexts and sudo policy. Independently verify the new login and password-prompted sudo in a second terminal. Original administrator remains unchanged even if creation is incomplete. Account creation is not rolled back by generic file backups.
 - Options 2 and 3 require a **standalone** execution from a verified replacement local sudo user, not `ubuntu`, and Ubuntu only. They refuse while `ubuntu` has running processes. Review cloud-init, IAM/managed identity, services, cron, sudoers, files, backups and console first. Option 2 expires the `ubuntu` account via the account database (retains the existing password-lock state and home) with best-effort expiry rollback if replacement access is not confirmed. Expiration is not deletion; verify PAM and cloud-init behavior, reboot only in a recoverable lab, and retain the snapshot. Option 3 removes an already expired local `ubuntu` account with typed confirmation, **without** deleting its home or using force. Account deletion is not reversible by the script. File ownership may be orphaned; review UID reuse, dependencies and cloud-init recreation manually. Do not retire the currently active administrator.
 
-## Previous SSH port review (new in v4.2.2)
+## Previous SSH port verification and cleanup
 
-A listener, local firewall allowance and cloud firewall rule are distinct. Port migration in prior releases intentionally retained old firewall access while confirming new access. Inspect locally:
+A listener, local firewall allowance and cloud firewall rule are distinct. Since v4.2.3, a successful migration requires the old port to be absent from effective sshd configuration and local IPv4/IPv6 TCP listening sockets, and the new port to be configured and listening. A fresh independent login is required. If the checks fail, the guarded migration aborts and attempts recovery. The guided migration automatically offers review of the old host allow rule; removal remains optional. Inspect locally:
 
 ```bash
 sudo sshd -T | grep '^port '
@@ -48,7 +85,7 @@ sudo iptables -S INPUT
 sudo ip6tables -S INPUT
 ```
 
-For an obsolete port **not configured or listening**, `sudo python3 v4.2-harden.py --modules ssh-cleanup` can review and optionally retire exact single-port TCP ACCEPT rules from recognized raw iptables INPUT chains with existing persistence files, under the existing network recovery checkpoint. It refuses if the old port is in use, the new listener can't be verified or the policy is custom. It skips UFW/native/custom policies, broad matches, jumps, ranges and unknown rule types. Confirm new independent SSH access before and after removal. The cloud-side old rule remains manual in the applicable NSG/security list. Removing one exact rule does not prove the port is blocked by all rules; review IPv4, IPv6, other matches and external reachability. Review the active port's admin-source CIDR; a new explicit confirmation is required for unrestricted source addresses, but existing broad rules are NOT modified automatically.
+For an obsolete port **not configured or listening**, `sudo python3 v4.2-harden.py --modules ssh-cleanup` can review and optionally retire exact single-port TCP ACCEPT rules from recognized raw iptables INPUT chains with existing persistence files, under the existing network recovery checkpoint. It refuses if the old port is in use, the new listener can't be verified or the policy is custom. It skips UFW/native/custom policies, broad matches, jumps, ranges and unknown rule types. Confirm new independent SSH access before and after removal. The cloud-side old rule remains manual in the applicable NSG/security list. Removing one exact rule does not prove the port is blocked by all rules; review IPv4, IPv6, other matches and external reachability. The tool asks you to test both ports from an independent authorized client (PowerShell commands are printed). An untested externally reachable path stays REVIEW; reporting the new port unreachable triggers recovery. A successful result is scoped to the tested client, not all network paths. Review/remove obsolete provider ingress manually only after the new access works. Review the active port's admin-source CIDR; a new explicit confirmation is required for unrestricted source addresses, but existing broad rules are NOT modified automatically.
 
 ## Advanced quick start
 
@@ -122,7 +159,7 @@ An unlisted Debian/Ubuntu release requires `--allow-untested-os` and explicit ac
 | docker | minimal + AppArmor inspection and Docker-aware review/config |
 | custom | explicit comma-separated `--modules` selection |
 
-The maximum profile is not inherently suitable for a tiny VPS. Explicitly select the modules appropriate to a workload. Neither the balanced nor maximum profiles automatically run experimental network/encryption modules.
+The five added mutation modules are explicit opt-in, labeled lab-only, and are not selected by built-in profiles. The maximum profile is not inherently suitable for a tiny VPS. Explicitly select the modules appropriate to a workload. Neither the balanced nor maximum profiles automatically run experimental network/encryption modules.
 
 ### Changes from v4.1
 
@@ -158,10 +195,12 @@ flowchart TD
 
 - Log: `/var/log/vps-hardening-v4.2.log` (root-only).
 - State: `/var/lib/vps-hardening/state.json` (root-only).
+- Historical run evidence: `/var/lib/vps-hardening/runs/*.json` (root-only; inspect and sanitize before sharing). Each apply stores its own version, selected results and checks rather than losing earlier evidence.
+- Last verified local SSH migration and operator-reported external outcome: `/var/lib/vps-hardening/ssh-migration.json` (root-only); later audits recheck actual ports, rather than treating history as current proof.
 - Configuration backups: `/var/backups/vps-harden/<timestamp>-<id>/`, including manifest where tracked.
 - Network checkpoint: its backup directory also contains `network-recover.py`, `network.json`, optional iptables snapshots, and a recovery receipt if invoked. The actual directory is printed by the script.
 
-Do not make concurrent administrative firewall or SSH changes while a network checkpoint is armed. The helper can restore tracked config and replay captured iptables tables, but cannot restore arbitrary native nftables policy, package state, cloud firewall rules, external workload state, or survive a reboot of the VM as a transient timer. It does not promise the original SSH session will survive. If recovery fails, use the provider console and VM snapshot. The script deliberately keeps committed earlier checkpoints if a later independent module fails; do not assume a full-run rollback.
+Protected tool commands and atomic file writes share the recovery helper's lock and are limited by the time remaining before rollback. This reduces the risk of a late write racing recovery; asynchronous service jobs, process interruption and timer behavior still require fault-injection tests on real Linux VMs. Do not make concurrent administrative firewall or SSH changes while a network checkpoint is armed. The helper can restore tracked config and replay captured iptables tables, but cannot restore arbitrary native nftables policy, package state, cloud firewall rules, external workload state, or survive a reboot of the VM as a transient timer. It does not promise the original SSH session will survive. If recovery fails, use the provider console and VM snapshot. The script deliberately keeps committed earlier checkpoints if a later independent module fails; do not assume a full-run rollback.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -176,13 +215,13 @@ Provider controls are reported as MANUAL rather than automatically certified. Th
 ## Development and evidence
 
 ```bash
-python3 -m py_compile v4.2-harden.py tests/test_hardening.py
+python3 -m py_compile v4.2-harden.py tests/test_hardening.py tests/test_verification.py
 python3 -m unittest discover -s tests -v
 ```
 
-No root or third-party Python package is needed for the tests. **77 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, and Docker config merge. The exact test output is included in TEST-RESULTS.txt.
+No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. This v4.2.2 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.4 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

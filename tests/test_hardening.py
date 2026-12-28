@@ -152,7 +152,7 @@ class GuidedMenuTests(Base):
 
     def test_every_module_has_beginner_explanation(self):
         self.assertEqual(set(h.BEGINNER_MODULES), set(h.MODULES))
-        self.assertEqual(h.GUIDANCE_ONLY, {"livepatch", "fwknop", "totp", "remote-syslog"})
+        self.assertEqual(h.GUIDANCE_ONLY, {"livepatch", "fwknop", "totp", "remote-syslog", "geoip", "legacy-review"})
 
     def test_enter_defaults_to_balanced_without_experimental_modules(self):
         opts=h.RunOptions()
@@ -324,6 +324,99 @@ class PersonalizationAndCleanupTests(Base):
         for profile in ("balanced","minimal","maximum","docker"):
             self.assertFalse({"personalize","ssh-cleanup"}&set(h.selected_modules(h.RunOptions(profile=profile))))
         self.assertEqual(h.selected_modules(h.RunOptions(modules="personalize,ssh-cleanup")),["ssh-cleanup","personalize"])
+
+
+class FinalStabilizationTests(Base):
+    def test_local_closure_requires_old_absence_and_new_presence(self):
+        runner=mock.Mock()
+        for cfg,live,good in [
+            ("port 29872\n","LISTEN 0 128 0.0.0.0:29872 0.0.0.0:*\n",True),
+            ("port 29872\nport 22\n","LISTEN 0 128 0.0.0.0:29872 0.0.0.0:*\n",False),
+            ("port 29872\n","LISTEN 0 128 [::]:22 [::]:*\nLISTEN 0 128 [::]:29872 [::]:*\n",False),
+            ("port 29872\n","",False),
+        ]:
+            with self.subTest(cfg=cfg,live=live):
+                runner.run.side_effect=[h.CommandResult([],0,cfg),h.CommandResult([],0,live)]
+                if good: h.require_local_port_closure(runner,"22","29872")
+                else:
+                    with self.assertRaises(h.HardeningError): h.require_local_port_closure(runner,"22","29872")
+
+    def test_external_observation_does_not_invent_external_reachability(self):
+        for choice,expected in [("0","not tested"),("1","old unreachable / new reachable from tested client"),("2","old reachable / review")]:
+            with self.subTest(choice=choice),mock.patch.object(h,"selection_prompt",return_value=choice),contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(h.external_port_observation("22","29872"),expected)
+        with mock.patch.object(h,"selection_prompt",return_value="3"),contextlib.redirect_stdout(io.StringIO()),self.assertRaises(h.HardeningError):
+            h.external_port_observation("22","29872")
+
+    def test_previous_port_record_survives_unrelated_run_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);hist=root/"ssh-migration.json";other=root/"state.json"
+            record={"old_port":"24444","new_port":"29872","local_closed":True,"external_observation":"not tested"}
+            with mock.patch.object(h,"STATE_DIR_DEFAULT",root),mock.patch.object(h,"SSH_MIGRATION_PATH",hist),mock.patch.object(h,"STATE_FILE_DEFAULT",other):
+                h.record_ssh_migration(record);h.save_run_state({"modules":["auditd"]})
+                self.assertEqual(h.read_ssh_migration(),record)
+                self.assertEqual(stat.S_IMODE(hist.stat().st_mode),0o600)
+
+    def test_network_migration_offers_previous_port_cleanup_and_records_verification(self):
+        runner=mock.Mock();runner.exists.return_value=True;opts=h.RunOptions(modules="ssh")
+        def migrated(r,o,i,n):
+            o._ssh_port="29872";o._ssh_previous_port="22"
+            return h.outcome("SSH test verified","VERIFIED",h.evidence("SSH","Fixture verified"))
+        guard=mock.Mock()
+        with mock.patch.object(h,"current_ssh_port",return_value="22"),mock.patch.object(h,"init_backup",return_value=mock.Mock()),mock.patch.object(h,"NetworkGuard",return_value=guard),mock.patch.object(h,"harden_ssh",side_effect=migrated),mock.patch.object(h,"cleanup_old_ssh",return_value="specific stale rules removed / cloud review required") as clean,mock.patch.object(h,"require_local_port_closure") as check,mock.patch.object(h,"external_port_observation",return_value="not tested"),mock.patch.object(h,"record_ssh_migration") as save,contextlib.redirect_stdout(io.StringIO()):
+            port,result=h._run_network(runner,opts,h.SystemInfo(),["ssh"],mock.Mock())
+        self.assertEqual(port,"29872");self.assertEqual(clean.call_args.args[-1],"22");check.assert_called_with(runner,"22","29872");guard.confirm.assert_called_once();save.assert_called_once();self.assertEqual(result[0]["migration"]["external_observation"],"not tested")
+
+    def test_local_keys_preserve_restrictions_and_deduplicate_fingerprints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);folder=home/".ssh";folder.mkdir(mode=0o700);auth=folder/"authorized_keys"
+            auth.write_text('ssh-ed25519 YWJj first\nfrom="192.0.2.2" ssh-ed25519 YWJj restricted\nssh-ed25519 YWJj duplicate\n');auth.chmod(0o600)
+            acct=mock.Mock(pw_uid=os.getuid(),pw_dir=str(home),pw_name="testadmin")
+            with mock.patch.object(h,"effective_key_source",return_value=True),mock.patch.object(h,"key_fingerprint",side_effect=lambda r,k:"SHA256:abc" if h.public_key_line(k) else None):
+                self.assertEqual(h.local_reusable_keys(mock.Mock(),acct),[("ssh-ed25519 YWJj first","SHA256:abc")])
+                auth.chmod(0o666);self.assertEqual(h.local_reusable_keys(mock.Mock(),acct),[])
+
+    def test_local_key_symlink_and_managed_policy_are_not_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);folder=home/".ssh";folder.mkdir(mode=0o700);target=home/"key";target.write_text("ssh-ed25519 YWJj")
+            (folder/"authorized_keys").symlink_to(target);acct=mock.Mock(pw_uid=os.getuid(),pw_dir=str(home),pw_name="testadmin")
+            with mock.patch.object(h,"effective_key_source",return_value=True): self.assertEqual(h.local_reusable_keys(mock.Mock(),acct),[])
+            with mock.patch.object(h,"effective_key_source",return_value=False): self.assertEqual(h.local_reusable_keys(mock.Mock(),acct),[])
+
+    def test_reuse_selected_key_without_hidden_input(self):
+        runner=mock.Mock();account=mock.Mock(pw_uid=1000)
+        with mock.patch.dict(os.environ,{"SUDO_USER":"ubuntu"}),mock.patch.object(h,"local_account",return_value=account),mock.patch.object(h,"local_reusable_keys",return_value=[("ssh-ed25519 YWJj first","SHA256:one"),("ssh-ed25519 ZGVm second","SHA256:two")]),mock.patch.object(h,"selection_prompt",return_value="2"),mock.patch.object(h,"hidden_input",side_effect=AssertionError("asked for key")),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(h.choose_personal_public_key(runner),"ssh-ed25519 ZGVm second")
+
+    def test_existing_admin_with_key_is_not_modified(self):
+        runner=mock.Mock();runner.run.return_value=h.CommandResult([],0,"sudo")
+        account=mock.Mock(pw_uid=1001)
+        with mock.patch.object(h,"require_key_only_ssh"),mock.patch.object(h,"prompt_input",return_value="moh"),mock.patch.object(h.pwd,"getpwnam",return_value=account),mock.patch.object(h,"local_account",return_value=account),mock.patch.object(h,"local_reusable_keys",return_value=[("ssh-ed25519 YWJj","SHA256:abc")]),mock.patch.object(h,"verify_new_admin",return_value=True),mock.patch.object(h,"hidden_input",side_effect=AssertionError("asked for key")),contextlib.redirect_stdout(io.StringIO()):
+            status=h.create_personal_admin(runner,"29872")
+        self.assertIn("retained",status.status);self.assertEqual(runner.run.call_args.args[0],["id","-nG","moh"])
+
+    def test_guard_caps_timeout_and_serializes_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp);guard=h.NetworkGuard(h.CommandRunner(),mock.Mock(session_dir=d));guard.deadline=h.time.monotonic()+35
+            h._NETWORK_GUARD=guard
+            def proc(argv,**kwargs):
+                self.assertLessEqual(kwargs["timeout"],20.0)
+                with (d/"recovery.lock").open("a") as lock:
+                    with self.assertRaises(BlockingIOError): h.fcntl.flock(lock,h.fcntl.LOCK_EX|h.fcntl.LOCK_NB)
+                return subprocess.CompletedProcess(argv,0,""," ")
+            with mock.patch.object(subprocess,"run",side_effect=proc):
+                self.assertTrue(h.CommandRunner().run(["systemctl","restart","ssh"],timeout=300).ok)
+            with (d/"recovery.lock").open("a") as lock:h.fcntl.flock(lock,h.fcntl.LOCK_EX|h.fcntl.LOCK_NB)
+            with self.assertRaises(h.HardeningError):h.CommandRunner().run(["apt-get","install","ufw"])
+
+    def test_crowdsec_conflict_is_skipped(self):
+        with mock.patch.object(h,"fail2ban_active",return_value=True),mock.patch.object(h,"install_crowdsec",side_effect=AssertionError("overlapping engine installed")):
+            outcome=h.setup_crowdsec(mock.Mock(),h.RunOptions(),h.SystemInfo(),"22",mock.Mock())
+        self.assertIn("skipped",outcome.status)
+
+    def test_wireguard_decline_has_explicit_status(self):
+        with mock.patch.object(h,"prompt_yes_no",return_value=False),mock.patch.object(h,"install_wireguard",side_effect=AssertionError("installed")):
+            self.assertIn("skipped",h.setup_wireguard(mock.Mock(),h.RunOptions(),h.SystemInfo(),"22",mock.Mock()).status)
 
 
 class BackupTests(Base):
