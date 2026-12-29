@@ -1,3 +1,14 @@
+# v4.2.8 acceptance gates — TOTP and sole administrator
+
+Reported OCI v4.2.7 incident: the authenticator enrollment prompt accepted the file update, then the old exact-0600 validator rejected metadata before SSH/PAM activation. Upstream authenticator PAM writes mode 0400; the exact file metadata on this VPS has not been reported. v4.2.8 accepts both 0400 and 0600. 206 isolated regression tests passed (21 new); no live SSH/PAM, account deletion, or provider console changes were performed.
+
+1. Inspect only owner, mode, file type and link count of the existing enrollment, never its contents. Retry TOTP for the same personal admin; valid owner-only 0400/0600 secret is retained. Confirm independent key-only rejection once, key plus fresh code login and sudo, and fallback login under auth-only rollback. Test incorrect/expired code and timed recovery only on a disposable snapshot.
+2. Confirm personal serial-console password login and sudo independently of ubuntu, plus recoverable snapshot and no SSH automation dependencies. Run standalone personalization option 4 from the personal admin. Observe exact effective AllowUsers and key+TOTP, unchanged SSH port/firewall, fresh personal MFA/sudo login, and refusal of a new ubuntu SSH login. Deliberately reject login confirmation on a disposable VM to validate timer recovery; test custom AllowUsers refusal.
+3. Stop existing ubuntu sessions without disrupting owned services. Option 2 expires ubuntu and records boot ID; option 3 before reboot must refuse. After controlled reboot, independently check personal SSH MFA and sudo, provider console, services and exclusive policy; then option 3 with typed confirmation removes the expired local account but leaves home/files. Verify getent/passwd and effective allowlist. Rerun TOTP to check existing sole-admin configuration without fallback. Record only sanitized evidence.
+4. Run new Python CI, real OCI socket and service mode integration, external port and reboot persistence, and other providers before stable promotion.
+
+---
+
 # v4.2.7 consolidation acceptance gates
 
 **Local:** 185 isolated regression fixtures (27 new). They simulate Telegram getMe/sendMessage, HTTP errors, destination correction and private pairing; test scoped PAM and SSH generation, effective-policy rejection, existing secret reuse, auth-only recovery and commit refusal if key-only access is accepted; isolate invalid scanner configuration. They do not execute a real bot/PAM login or change a real server.

@@ -30,3 +30,7 @@ The user reported a fresh OCI Ubuntu 24.04.5 x86_64 port migration failing prior
 ## Reported v4.2.6 OCI trial — sanitized evidence
 
 Ubuntu 24.04.5 x86_64: operator confirmed fresh login on TCP/29872, old TCP/22 absent locally, old-port host denies and IPv4/IPv6 persistence verified, network checkpoint committed. The external port test was not performed during this run; boot persistence was not tested by reboot. Personal administrator, several baseline controls and auditd verified in the supplied report. Totals: VERIFIED=8, PRESERVED=1, REVIEW=6, MANUAL=2, FAILED=2, NOT_RUN=3. Telegram getMe passed; sendMessage returned HTTP 400, exact error not retained. TOTP guidance-only (no implementation), rkhunter config-check exit 1, leaving Lynis/secrets/AIDE not run. v4.2.7 is the corrective candidate, not yet live-tested.
+
+## Reported v4.2.7 TOTP enrollment incident
+
+OCI Ubuntu 24.04.5: authenticator CLI accepted saving the enrollment; the exact-0600 pre-activation metadata check rejected it. No SSH MFA activation was confirmed. Mode 0400 is a legitimate upstream result, but the user's exact stat output remains pending. v4.2.8 accepts both secure modes and adds staged exclusive SSH access and Ubuntu retirement after verified MFA/console/reboot. New live acceptance is pending.

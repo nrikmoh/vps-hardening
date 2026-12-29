@@ -69,3 +69,7 @@ The v4.2.5 OCI rollback failure motivated staged dual-port migration, original-m
 ## v4.2.7 follow-up
 
 Restores an actual per-user TOTP enrollment/activation path rather than porting the legacy global PAM changes. Telegram adds destination pairing and API result validation; read-only commands require a private authorized chat and an independent reply confirmation. Scanner failure remains explicit without halting independent local controls. Implementation is tested with isolated fixtures; genuine provider/PAM/Telegram acceptance remains pending.
+
+## v4.2.8 follow-up
+
+Corrects private Google Authenticator file validation (0400 and 0600) rather than rewriting credentials. Adds staged, managed MFA-gated single-admin SSH allowlist and default Ubuntu expiry/deletion with an actual boot-ID checkpoint and console recovery. It preserves service accounts and default-user home files. This is isolated fixture verification, not live qualification.

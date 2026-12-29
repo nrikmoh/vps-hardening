@@ -138,6 +138,27 @@ test_ufw_missing_ipv6_is_explicit_review (test_network_ux.NetworkUX.test_ufw_mis
 test_ufw_precedence_failure_is_not_success (test_network_ux.NetworkUX.test_ufw_precedence_failure_is_not_success) ... ok
 test_unknown_listener_retained (test_network_ux.NetworkUX.test_unknown_listener_retained) ... ok
 test_unresolved_listener_never_claimed_closed (test_network_ux.NetworkUX.test_unresolved_listener_never_claimed_closed) ... ok
+test_authenticator_0400_and_0600_preserved_and_reused (test_sole_admin.Enrollment428.test_authenticator_0400_and_0600_preserved_and_reused) ... ok
+test_blank_lines_around_pam_include_preserved (test_sole_admin.Enrollment428.test_blank_lines_around_pam_include_preserved) ... ok
+test_group_writable_home_refused (test_sole_admin.Enrollment428.test_group_writable_home_refused) ... ok
+test_reject_permissive_modes_with_safe_diagnostic (test_sole_admin.Enrollment428.test_reject_permissive_modes_with_safe_diagnostic) ... ok
+test_symlink_and_multiple_links_refused (test_sole_admin.Enrollment428.test_symlink_and_multiple_links_refused) ... ok
+test_allowusers_output_keeps_all_entries (test_sole_admin.ExclusivePolicy428.test_allowusers_output_keeps_all_entries) ... ok
+test_default_account_cannot_be_sole_personal_user (test_sole_admin.ExclusivePolicy428.test_default_account_cannot_be_sole_personal_user) ... ok
+test_exact_policy_excludes_root_and_default_and_rejects_extra_users (test_sole_admin.ExclusivePolicy428.test_exact_policy_excludes_root_and_default_and_rejects_extra_users) ... ok
+test_existing_sole_admin_totp_rerun_needs_no_retired_fallback (test_sole_admin.ExclusivePolicy428.test_existing_sole_admin_totp_rerun_needs_no_retired_fallback) ... ok
+test_finalize_commits_after_both_login_checks (test_sole_admin.ExclusivePolicy428.test_finalize_commits_after_both_login_checks) ... ok
+test_finalize_recovers_on_default_login_not_denied (test_sole_admin.ExclusivePolicy428.test_finalize_recovers_on_default_login_not_denied) ... ok
+test_finalize_recovers_on_failed_mfa (test_sole_admin.ExclusivePolicy428.test_finalize_recovers_on_failed_mfa) ... ok
+test_finalize_refuses_unverified_console (test_sole_admin.ExclusivePolicy428.test_finalize_refuses_unverified_console) ... ok
+test_unmanaged_allowusers_refused (test_sole_admin.ExclusivePolicy428.test_unmanaged_allowusers_refused) ... ok
+test_already_expired_account_records_checkpoint_without_deleting (test_sole_admin.Retirement428.test_already_expired_account_records_checkpoint_without_deleting) ... ok
+test_boot_receipt_requires_matching_identity_expiry_and_different_boot (test_sole_admin.Retirement428.test_boot_receipt_requires_matching_identity_expiry_and_different_boot) ... ok
+test_deletion_only_after_expiry_reboot_and_mfa (test_sole_admin.Retirement428.test_deletion_only_after_expiry_reboot_and_mfa) ... ok
+test_deletion_refuses_same_boot (test_sole_admin.Retirement428.test_deletion_refuses_same_boot) ... ok
+test_deletion_refuses_unverified_console (test_sole_admin.Retirement428.test_deletion_refuses_unverified_console) ... ok
+test_new_expiration_records_current_boot_and_registers_undo (test_sole_admin.Retirement428.test_new_expiration_records_current_boot_and_registers_undo) ... ok
+test_no_retirement_without_managed_mfa_or_exclusive_allowlist (test_sole_admin.Retirement428.test_no_retirement_without_managed_mfa_or_exclusive_allowlist) ... ok
 test_unverified_new_ingress_persistence_retains_old_path (test_ssh_staged.PersistenceGate.test_unverified_new_ingress_persistence_retains_old_path) ... ok
 test_recovery_records_exact_failure_and_does_not_start_daemon (test_ssh_staged.Recovery426.test_recovery_records_exact_failure_and_does_not_start_daemon) ... ok
 test_recovery_restarts_original_socket_mode_no_enable_disable (test_ssh_staged.Recovery426.test_recovery_restarts_original_socket_mode_no_enable_disable) ... ok
@@ -185,6 +206,6 @@ test_immediate_and_saved_results_print_check_details (test_verification.Verifica
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
 
 ----------------------------------------------------------------------
-Ran 185 tests in 1.150s
+Ran 206 tests in 1.273s
 
 OK
