@@ -86,6 +86,39 @@ test_committed_recovery_does_not_execute_commands (test_hardening.RecoveryTests.
 test_recovery_restores_first_snapshot_and_is_idempotent (test_hardening.RecoveryTests.test_recovery_restores_first_snapshot_and_is_idempotent) ... ok
 test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source_compiles) ... ok
 test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
+test_alert_state_priority (test_health_retirement_ui.Health430.test_alert_state_priority) ... ok
+test_allowlist_and_timeout (test_health_retirement_ui.Health430.test_allowlist_and_timeout) ... ok
+test_capped_journal_explicit (test_health_retirement_ui.Health430.test_capped_journal_explicit) ... ok
+test_destination_pin_refuses_changed_token_or_chat (test_health_retirement_ui.Health430.test_destination_pin_refuses_changed_token_or_chat) ... ok
+test_df_worst_not_names_and_unknown (test_health_retirement_ui.Health430.test_df_worst_not_names_and_unknown) ... ok
+test_event_counts_do_not_transmit_messages_or_ip (test_health_retirement_ui.Health430.test_event_counts_do_not_transmit_messages_or_ip) ... ok
+test_group_chat_rejected_before_api (test_health_retirement_ui.Health430.test_group_chat_rejected_before_api) ... ok
+test_health_cli_options_isolated (test_health_retirement_ui.Health430.test_health_cli_options_isolated) ... ok
+test_health_is_opt_in_and_aide_last (test_health_retirement_ui.Health430.test_health_is_opt_in_and_aide_last) ... ok
+test_install_reads_back_timer_and_agent (test_health_retirement_ui.Health430.test_install_reads_back_timer_and_agent) ... ok
+test_install_requires_delivery (test_health_retirement_ui.Health430.test_install_requires_delivery) ... ok
+test_install_requires_operator_confirmation (test_health_retirement_ui.Health430.test_install_requires_operator_confirmation) ... ok
+test_install_rolls_back_inactive_timer (test_health_retirement_ui.Health430.test_install_rolls_back_inactive_timer) ... ok
+test_install_rolls_back_invalid_unit (test_health_retirement_ui.Health430.test_install_rolls_back_invalid_unit) ... ok
+test_journal_parse_failure_unknown_not_zero (test_health_retirement_ui.Health430.test_journal_parse_failure_unknown_not_zero) ... ok
+test_native_systemd_unit_validation (test_health_retirement_ui.Health430.test_native_systemd_unit_validation) ... skipped 'local environment does not run systemd; unit verify requires CI'
+test_preview_has_no_apply_or_send (test_health_retirement_ui.Health430.test_preview_has_no_apply_or_send) ... ok
+test_preview_unknown_is_review_exit (test_health_retirement_ui.Health430.test_preview_unknown_is_review_exit) ... ok
+test_private_chat_kind_and_id_required (test_health_retirement_ui.Health430.test_private_chat_kind_and_id_required) ... ok
+test_report_split_keeps_all_findings (test_health_retirement_ui.Health430.test_report_split_keeps_all_findings) ... ok
+test_schedule_strict_and_persistent (test_health_retirement_ui.Health430.test_schedule_strict_and_persistent) ... ok
+test_send_checks_recipient_response (test_health_retirement_ui.Health430.test_send_checks_recipient_response) ... ok
+test_send_cli_requires_destination_pin_and_defer_lock (test_health_retirement_ui.Health430.test_send_cli_requires_destination_pin_and_defer_lock) ... ok
+test_send_cli_returns_success_only_for_verified_delivery (test_health_retirement_ui.Health430.test_send_cli_returns_success_only_for_verified_delivery) ... ok
+test_compact_summary_and_verbose_preserved (test_health_retirement_ui.Retirement430.test_compact_summary_and_verbose_preserved) ... ok
+test_menu_maintenance_actions (test_health_retirement_ui.Retirement430.test_menu_maintenance_actions) ... ok
+test_retire_cli_and_rotation_modes (test_health_retirement_ui.Retirement430.test_retire_cli_and_rotation_modes) ... ok
+test_retirement_stage_guards (test_health_retirement_ui.Retirement430.test_retirement_stage_guards) ... ok
+test_rotation_refuses_sole_admin (test_health_retirement_ui.Retirement430.test_rotation_refuses_sole_admin) ... ok
+test_rotation_switches_seed_and_requires_two_logins (test_health_retirement_ui.Retirement430.test_rotation_switches_seed_and_requires_two_logins) ... ok
+test_wizard_blocks_retirement_if_enrollment_shared (test_health_retirement_ui.Retirement430.test_wizard_blocks_retirement_if_enrollment_shared) ... ok
+test_wizard_never_advances_two_stages (test_health_retirement_ui.Retirement430.test_wizard_never_advances_two_stages) ... ok
+test_wizard_reboot_requires_no_mutations (test_health_retirement_ui.Retirement430.test_wizard_reboot_requires_no_mutations) ... ok
 test_activation_commits_only_after_confirmations (test_mfa_telegram_recovery.MFA427.test_activation_commits_only_after_confirmations) ... ok
 test_auth_only_recovery_does_not_stop_network (test_mfa_telegram_recovery.MFA427.test_auth_only_recovery_does_not_stop_network) ... ok
 test_custom_match_or_custom_include_refused (test_mfa_telegram_recovery.MFA427.test_custom_match_or_custom_include_refused) ... ok
@@ -216,7 +249,7 @@ test_immediate_and_saved_results_print_check_details (test_verification.Verifica
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
 
 ----------------------------------------------------------------------
-Ran 216 tests in 1.558s
+Ran 249 tests in 2.404s
 
-OK (skipped=1)
+OK (skipped=2)
 Native PAM tests: kernel audit unavailable; test-only audit_open fixture active.

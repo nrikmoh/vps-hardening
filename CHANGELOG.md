@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.3.0 — Guided access retirement, private daily monitoring, compact dashboard
+
+- Add prominent post-MFA and startup retirement task, dedicated staged wizard (menu 13 / --retire-default-account), retaining v4.2.9 timed sole-admin verification and expiry/reboot/deletion gates. Ubuntu-only; never guess other default accounts.
+- Add explicitly requested private TOTP rotation (menu 16 / --rotate-totp) with distinct verified recovery account before exclusive access, new seed verification and fresh MFA/fallback login. Preserve original SSH policy; never back up an exposed seed.
+- Daily health report (menu 14 / --modules health), protected root agent, private Telegram destination validation and pin, initial receipt confirmation, persistent systemd timer, scheduled service check pending and read-only local preview (menu 15 / --health-report). Bounded checks and aggregate events; no scanner execution, raw logs, cloud API, or package refresh.
+- Compact grouped dashboard, provider/system line, actionable next task, concise progress/results with --verbose or --status detailed evidence. Existing CLI entrypoint retained.
+- Local 249 tests, 247 passed and two environment-dependent skips; require actual Google Authenticator and systemd unit verification in CI. No new OCI apply, Telegram delivery or real timer activation performed locally. Prior OCI v4.2.9 user-reported key+TOTP and Telegram delivery succeeded; rootkit and secrets module failures remain separate open issues.
+
 ## v4.2.9 — Correct PAM credential establishment
 
 - OCI v4.2.8 logs confirmed the valid SSH key and authenticator code, then fatal PAM setcred permission denial. Explicitly map PAM_IGNORE to ignore in the conditional module; do not skip the authenticator. Preserve fail-closed OTP behavior and the recovery account's normal authentication path.
