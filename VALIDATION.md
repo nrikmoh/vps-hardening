@@ -1,3 +1,34 @@
+# v4.2.7 consolidation acceptance gates
+
+**Local:** 185 isolated regression fixtures (27 new). They simulate Telegram getMe/sendMessage, HTTP errors, destination correction and private pairing; test scoped PAM and SSH generation, effective-policy rejection, existing secret reuse, auth-only recovery and commit refusal if key-only access is accepted; isolate invalid scanner configuration. They do not execute a real bot/PAM login or change a real server.
+
+**Reported OCI v4.2.6:** local SSH migration checkpoint committed on Ubuntu 24.04.5; old TCP port absent, IPv4 and IPv6 deny/persistence checked, independent key login and sudo confirmed. External observation and reboot verification incomplete. Telegram token accepted but destination rejected HTTP 400; TOTP returned guidance-only; rkhunter config-check returned 1; later modules not run. No exact rkhunter option or Telegram server description was recorded.
+
+**Required real acceptance tests before stable label:**
+
+1. On the verified recoverable OCI lab, retry Telegram alone. Start the bot privately, paste masked token, auto-pair the exact challenge, see the test message in the correct chat. Test wrong destination, retry and no credential write on failure. If requested, deploy the unprivileged daemon and confirm fresh /help and /status responses. Validate refusal of unauthorized chats/webhooks.
+2. Retain two independently verified local sudo admins and console. Enroll target privately or reuse a valid secret. Require SSH key plus TOTP for target, valid-key-only login denied, new key+OTP login and sudo success, fallback key login unchanged. Verify no port/firewall changes. Deliberately reject test confirmation and let timer expire in a separate disposable snapshot; verify original config and access. Repeat in service activation mode, after reboot and on rerun. Do not expose QR, secrets or scratch codes.
+3. Inspect the actual invalid rkhunter option via its local config check, repair using package-specific documentation and re-run scanner. Verify later selected modules are processed even on isolated failure; don't refresh a trust baseline automatically.
+4. Verify external TCP old/new, independent SSH authentication, SSH activation and firewall rules after reboot. Record sanitized evidence, exact commit and environment. Run Python 3.8/3.10/3.12 CI and cloud/provider acceptance gates from previous releases before stable promotion.
+
+---
+
+# v4.2.6 additional acceptance gates
+
+**Reported prior-version incident (sanitized):** On OCI Ubuntu 24.04.5 x86_64, v4.2.5 failed before the independent new-port login. After recovery, TCP/22 was owned by sshd while ssh.socket was failed, ssh.service was inactive/disabled, /run/sshd was missing, and the recovery receipt contained two nonspecific systemctl errors. External TCP tests were positive on both ports but local TCP/29872 was not observed. Actual remote SSH login and failure details remain unverified. Do not treat TCP handshake alone as proof of authentication.
+
+**Local results:** 158 regression tests passed (15 new). Mocked unit transitions and recovery receipts cover the incident, unverified listener ownership, nonstandard KillMode, socket declaration mismatch, dual-port staging, decline, persistence gate, recovery exact errors and unwanted candidate port. These are isolated tests, not real systemd socket or OCI integration qualification.
+
+Acceptance on a **fresh disposable VPS with tested provider console**:
+1. Baseline: ssh.socket/ssh.service states, KillMode, actual listener owners and original independent key login. If unhealthy or orphaned, abort before any network mutation. Test socket-activated Ubuntu 24.04 and normal daemon activation separately.
+2. Stage TCP/22 and the chosen new port; verify the generated socket declaration, coordinated stop (if socket mode), runtime directory recreation, effective config/listener owners and remote key login/sudo before retirement. Check direct login on original port while still staged. Confirm that decline commits the two-port state rather than failing or inventing closure.
+3. Retire the old port only after explicit confirmation and fresh independent login. Verify new port remains configured/listening and old port absent, both IP-family host deny/persistence, external TCP tests and SSH authentication. Reboot only with tested recovery console.
+4. Deliberately fail new login and fail socket startup under a separate console. Verify rollback on the same activation mode, expected effective/listening ports, no unwanted candidate port, and exact failure receipt if recovery is incomplete. Test original active socket and service, service-only, firewall-only rollback, and timeout.
+5. Test old socket layouts whose Listen declarations don't match (safe refusal), custom unit/unknown process refusal, and missing new access persistence (old retained). Repeat on AWS/Azure/GCP/generic supported Linux images before broader stable claims.
+6. Run the GitHub Python 3.8/3.10/3.12 matrix. Record version, sanitized evidence and residual limitations; never publish actual credentials or public addresses.
+
+---
+
 # v4.2.5 additional acceptance gates
 
 Local regression results: 143 tests passed (25 new). A real pseudo-terminal test confirms masked bracketed paste, explicit Enter submission and terminal state restoration. Firewall and systemd tests use isolated fixtures, not a live VPS.

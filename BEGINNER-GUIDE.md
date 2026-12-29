@@ -19,7 +19,7 @@ This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs,
    sudo python3 v4.2-harden.py
    ```
 
-5. Select **1** for all module choices in a single plan, **3** for Balanced or **6** for custom. Read each explanation; `y` means include and `n` means skip. Enter uses the displayed default. Existing hardened machines should skip unnecessary repeat work. Selecting a module is a plan, not final apply consent. The script subsequently summarizes the plan, performs preflight and asks further confirmations. Select **7** for read-only audit, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for saved results, **0** to exit. Do not select unknown or experimental features on a server you rely on.
+5. Select **1** for all module choices in a single plan, **3** for Balanced or **6** for custom. Read each explanation; `y` means include and `n` means skip. Enter uses the displayed default. Existing hardened machines should skip unnecessary repeat work. Selecting a module is a plan, not final apply consent. The script subsequently summarizes the plan, performs preflight and asks further confirmations. Select **7** for read-only audit, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for saved results, **12** for TOTP only, **0** to exit. Do not select unknown or experimental features on a server you rely on.
 
 ## Understand the options
 
@@ -35,7 +35,8 @@ This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs,
 | Telegram | Notification integration | Optional; protect bot credentials. |
 | WireGuard / LUKS | VPN, new lab encryption image | Experimental; test on a separate disposable lab VM. LUKS is not automatic encryption of an existing VPS disk. |
 | Shared memory, temporary mounts, unused protocols, core limits, sudo policy | Selected older Bash controls | Explicit opt-in, lab-only. Each uses actual verification; read COMPARISON.md. Never select blindly. |
-| TOTP, SPA, Livepatch, remote syslog, GeoIP, legacy-review | Advanced access, privacy and service controls | Manual/guidance-only; remote syslog may generate a disabled example but does not activate transmission. |
+| TOTP | SSH key plus authenticator code for one local admin | Experimental; verified recovery admin and tested console required. |
+| SPA, Livepatch, remote syslog, GeoIP, legacy-review | Advanced access, privacy and service controls | Manual/guidance-only; remote syslog may generate a disabled example but does not activate transmission. |
 | Docker | Container configuration and inspection | Only when Docker exists; review published ports and schedule any restart. |
 | SOPS/age | Configuration secret encryption tools | Optional; backup keys safely. |
 
@@ -49,7 +50,9 @@ Use `sudo python3 v4.2-harden.py --modules personalize` after your original key-
 
 After the second session works, leave the old account in place until you have a tested snapshot and confirm no automation or service relies on it. To expire the default Ubuntu user, log in AS the new account, end all `ubuntu` sessions without killing services, and run the personalization module alone; choose 2. Do not expire or remove the active administrator. Expiration retains files. Only after recovery and persistence checks, choose 3 from the replacement account if you really need deletion; it removes the expired account entry but keeps files and home, which may have orphaned UID ownership. Cloud-init or managed identity systems may recreate users. Do not try this on a production host first.
 
-To close the old port, select **9 → 1** from the new maintenance menu, or run `sudo python3 v4.2-harden.py --modules ssh-cleanup`. Enter the old port (usually 22). Verify the displayed retained port before answering yes. Open a second terminal and confirm the new SSH key login and sudo. A ten-minute recovery timer protects tracked changes; do not close your first terminal. The tool will only repair a recognized OpenSSH listener, add targeted host denies for new connections in supported firewalls, report IPv4/IPv6 and persistence separately, and ask you to repeat the independent login. It will not kill an unidentified service or alter cloud rules. If the old listener remains unresolved or any check is missing, it reports REVIEW.
+Before closing an old port, the v4.2.6 migration configures both old and new ports, checks their owners and listeners, and asks you to verify a fresh SSH login and sudo on the new port. It then offers retirement. Declining retains both ports. A new live-only firewall allow without verified boot persistence also retains the old port. Never apply a network change if SSH units are failed/inactive or if you do not have a working recovery console.
+
+To close the old port later, select **9 → 1** from the new maintenance menu, or run `sudo python3 v4.2-harden.py --modules ssh-cleanup`. Enter the old port (usually 22). Verify the displayed retained port before answering yes. Open a second terminal and confirm the new SSH key login and sudo. A ten-minute recovery timer protects tracked changes; do not close your first terminal. The tool will only repair a recognized OpenSSH listener, add targeted host denies for new connections in supported firewalls, report IPv4/IPv6 and persistence separately, and ask you to repeat the independent login. It will not kill an unidentified service or alter cloud rules. If the old listener remains unresolved or any check is missing, it reports REVIEW.
 
 To configure your existing firewall, choose **9 → 2**. Select 1 to view current rules, 2 to allow a custom TCP/UDP port from a CIDR, 3 to allow web ports 80/443, 0 to finish. For public web IPv4 use 0.0.0.0/0; for public IPv6 use ::/0 separately. For private admin or app access prefer a trusted source CIDR. The editor preserves other existing rules, adds allows without bypassing earlier protective rules, and does not layer UFW on OCI iptables. It cannot narrow an existing broad allow simply by adding a scoped allow. Test the service from your intended client and configure the provider's corresponding cloud ingress manually.
 
@@ -66,7 +69,7 @@ Expected: the old port returns False and the new returns True. Also open a new S
 
 ## Telegram: why you could not see the token
 
-The old prompt did not echo characters, including pasted ones. Use menu **10** and choose **1 (masked)**. Paste the token (Windows Terminal usually Ctrl+Shift+V or right-click); stars appear. Press Enter. Paste numeric chat ID separately. Esc cancels and 0 skips setup. The script now limits failed input attempts and does not interrupt the remaining modules just because you skip Telegram. If paste still fails, select method 3 and follow the private two-line credential-file directions in README. Protect the file, delete it after use, and never send the token to anyone. Telegram must accept a test message before new credentials are saved.
+The old prompt did not echo characters, including pasted ones. Use menu **10** and choose **1 (masked)**. Paste the token (Windows Terminal usually Ctrl+Shift+V or right-click); stars appear. Press Enter. Press Enter at the numeric chat ID prompt for automatic pairing. Send /start and the unique pairing text to your own bot, then confirm. Esc cancels and 0 skips setup. The script now limits failed input attempts and does not interrupt the remaining modules just because you skip Telegram. If paste still fails, select method 3 and follow the private two-line credential-file directions in README. Protect the file, delete it after use, and never send the token to anyone. Telegram must accept a test message before new credentials are saved.
 
 ## After the run
 
@@ -82,3 +85,7 @@ sudo python3 v4.2-harden.py --audit-only
 - Exit code **4** is review findings, not necessarily an interrupted run. Exit **5** indicates a partial or failed apply. See README for the complete exit-code and recovery explanation.
 
 If SSH fails, don't close your existing terminal. The network recovery timer attempts to restore its tracked changes if not confirmed; use your tested provider console and snapshot if recovery is incomplete. Do not assume file backups reverse package installation, cloud rules, arbitrary native firewall state or workload changes. Report only sanitized test evidence.
+
+## Retry only the controls that did not work
+
+If SSH migration was already confirmed, do not repeat it. Run `sudo python3 v4.2-harden.py --modules telegram`, check the test message in Telegram, and optionally verify a fresh /help response. Then use menu 12 or `sudo python3 v4.2-harden.py --modules totp` on a recoverable lab with two verified local administrators. Read the scoped MFA and recovery steps in README first. If key+code fails, answer no; don't pretend a test worked. Keep the console ready. Use `sudo rkhunter --config-check` to inspect the scanner's invalid option privately; the tool cannot safely guess your package configuration. Retry unrelated modules using a comma-separated list rather than running all hardening again.

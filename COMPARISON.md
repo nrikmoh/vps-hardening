@@ -61,3 +61,11 @@ The five new mutation modules are lab-only and not selected by default profiles.
 ## v4.2.5 follow-up
 
 The verification-first v4.2.4 integration is retained. The next candidate adds explicitly confirmed old-port retirement, guarded OpenSSH repair, supported host firewall configuration and secure masked Telegram input. See README and VALIDATION for scope and pending acceptance.
+
+## v4.2.6 follow-up
+
+The v4.2.5 OCI rollback failure motivated staged dual-port migration, original-mode preservation and exact recovery receipts. See VALIDATION.md; the design change is locally regression-tested and requires real systemd/OCI acceptance.
+
+## v4.2.7 follow-up
+
+Restores an actual per-user TOTP enrollment/activation path rather than porting the legacy global PAM changes. Telegram adds destination pairing and API result validation; read-only commands require a private authorized chat and an independent reply confirmation. Scanner failure remains explicit without halting independent local controls. Implementation is tested with isolated fixtures; genuine provider/PAM/Telegram acceptance remains pending.
