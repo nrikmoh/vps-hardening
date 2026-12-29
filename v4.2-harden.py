@@ -64,7 +64,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.7"
+SCRIPT_VERSION = "4.2.8"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -2894,7 +2894,7 @@ def create_personal_admin(runner: CommandRunner, port: str) -> ModuleOutcome:
         log().warn_ui("New account created but access not verified; original account retained. Use console to troubleshoot.")
         return outcome("created / independent login pending","REVIEW",evidence("Local account and public key","New account, sudo group and selected fingerprint verified"),evidence("Independent login","Not confirmed; original administrator retained","REVIEW"))
     log().ok("Personal administrator login and sudo confirmed; original account retained.")
-    print("  To retire ubuntu later, SSH in AS the new personal user, exit all ubuntu sessions, confirm a snapshot and run --modules personalize again.")
+    print("  To retire ubuntu: activate TOTP for the replacement account first, then use --modules personalize option 4 (sole-admin SSH), 2 (expire), and 3 only after reboot verification.")
     return outcome("personal administrator verified by operator","VERIFIED",
                    evidence("Local account","New local non-root account and sudo membership verified"),
                    evidence("Public key","Installed fingerprint verified; private key never copied"),
@@ -2908,6 +2908,53 @@ def old_account_expiry(name: str) -> str:
             value=fields[7]
             if not value or value.isdigit(): return value
     raise HardeningError("Local account expiration could not be determined")
+
+
+def retirement_receipt_path():
+    return STATE_DIR_DEFAULT/"ubuntu-retirement.json"
+
+
+def current_boot_id():
+    try:
+        return str(uuid.UUID(pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+    except (OSError,ValueError):
+        raise HardeningError("Current system boot ID unavailable; cannot verify post-expiry reboot") from None
+
+
+def read_retirement_receipt():
+    path=retirement_receipt_path()
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.parent.is_symlink() or path.parent.stat().st_uid!=0 or stat.S_IMODE(path.parent.stat().st_mode)!=0o700:
+        raise HardeningError("Unsafe retirement checkpoint directory")
+    verify_root_config(path)
+    if stat.S_IMODE(path.stat().st_mode)!=0o600 or path.stat().st_size>4096:
+        raise HardeningError("Unsafe retirement checkpoint file")
+    try:
+        result=json.loads(path.read_text())
+        if not isinstance(result,dict) or type(result["old_uid"]) is not int or type(result["admin_uid"]) is not int or not re.fullmatch(r"[0-9]+",result["expiry"]):
+            raise ValueError
+        uuid.UUID(result["boot_id"])
+        return result
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise HardeningError("Retirement checkpoint invalid; inspect privately") from None
+
+
+def record_retirement_expiry(operator,old,expiry,*,force=False):
+    receipt=read_retirement_receipt()
+    expected={"old_uid":old.pw_uid,"admin_uid":operator.pw_uid,"expiry":expiry}
+    if not force and receipt and all(receipt.get(k)==v for k,v in expected.items()):
+        return
+    path=retirement_receipt_path()
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if path.parent.is_symlink() or path.parent.stat().st_uid!=0 or stat.S_IMODE(path.parent.stat().st_mode)!=0o700:
+        raise HardeningError("Unsafe retirement checkpoint directory")
+    atomic_write(path,json.dumps(dict(expected,boot_id=current_boot_id()))+"\n",0o600)
+
+
+def retirement_reboot_verified(operator,old,expiry):
+    receipt=read_retirement_receipt()
+    return bool(receipt and receipt["old_uid"]==old.pw_uid and receipt["admin_uid"]==operator.pw_uid and receipt["expiry"]==expiry and receipt["boot_id"]!=current_boot_id())
 
 
 def retire_ubuntu(runner: CommandRunner, opts: RunOptions, info: SystemInfo, port: str, *, delete: bool=False) -> ModuleOutcome:
@@ -2924,42 +2971,61 @@ def retire_ubuntu(runner: CommandRunner, opts: RunOptions, info: SystemInfo, por
     if "usepam yes" not in runner.run(["sshd","-T"]).stdout.splitlines(): raise HardeningError("PAM account expiration is not verified; review managed SSH identity manually")
     procs=runner.run(["ps","-u","ubuntu","-o","pid="],check=False)
     if procs.returncode not in (0,1) or procs.stdout.strip(): raise HardeningError("ubuntu still has running processes or could not be inspected; close its sessions and review services first")
-    if not verify_new_admin(runner,caller,port): return ModuleOutcome("skipped / replacement admin access not confirmed")
+    require_managed_totp(runner,operator,port)
+    if not exclusive_admin_policy(runner,caller,port):
+        raise HardeningError("First finalize sole-administrator SSH access via personalization option 4")
+    if not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code"):
+        return outcome("skipped / fresh MFA and sudo not confirmed","SKIPPED")
+    if not prompt_yes_no("Have you actually logged in as the personal admin on the provider serial console using the local password, and verified sudo?",default=False):
+        return outcome("skipped / console recovery independent of ubuntu not verified","SKIPPED")
     expiry=old_account_expiry("ubuntu")
     if not prompt_yes_no("Reviewed cloud-init, scheduled tasks, service accounts, owned files, sudoers and snapshot recovery?",default=False): return ModuleOutcome("skipped / dependency review not confirmed")
     if delete:
         if not expiry or int(expiry)>int(time.time()//86400): raise HardeningError("Expire ubuntu first, verify replacement login and reboot/persistence before removing the account")
+        if not retirement_reboot_verified(operator,old,expiry):
+            raise HardeningError("No matching expiry checkpoint from an earlier boot; run option 2, reboot with console ready, then verify and run option 3")
+        if not prompt_yes_no("A different boot ID is verified. Have you reverified exclusive SSH MFA login, sudo, console access and services after reboot?",default=False):
+            return outcome("skipped / post-expiration reboot verification pending","SKIPPED")
         print("  Removal is irreversible without recovery; home and files are retained, but numeric ownership and dependencies need manual review. UID reuse can expose orphaned files.")
         typed=prompt_input("Type REMOVE ubuntu to confirm deletion (no home deletion)")
         if typed!="REMOVE ubuntu": return ModuleOutcome("skipped / deletion not confirmed")
         runner.run(["userdel","ubuntu"])
         if local_account("ubuntu") is not None: raise HardeningError("Default account still exists; verify locally")
-        confirmed=verify_new_admin(runner,caller,port)
+        confirmed=mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code")
         return outcome("ubuntu account removed / home retained / cloud-init review" if confirmed else "ubuntu account removed / replacement login pending / use console",
                        "VERIFIED" if confirmed else "REVIEW",
                        evidence("Default account","Local account removed; home not deleted"),
+                       evidence("Exclusive SSH policy","Only personal admin allowed; managed key plus TOTP checked before removal"),
                        evidence("Replacement login","Confirmed by operator" if confirmed else "Unconfirmed; use verified console","OPERATOR" if confirmed else "REVIEW"))
-    if expiry and int(expiry)<=int(time.time()//86400): return outcome("already expired / ubuntu account retained","PRESERVED",evidence("Account expiry","Existing past expiry verified"))
+    if expiry and int(expiry)<=int(time.time()//86400):
+        record_retirement_expiry(operator,old,expiry)
+        return outcome("already expired / ubuntu account retained / reboot checkpoint recorded","PRESERVED",
+                       evidence("Account expiry","Existing past expiry verified"),
+                       evidence("Retirement checkpoint","Expiry and boot ID checkpoint preserved; deletion requires a different boot"))
     if not prompt_yes_no("Expire local ubuntu account now (home retained, no password reset)?",default=False): return ModuleOutcome("skipped / expiry declined")
-    runner.run(["chage","-E","1","ubuntu"])
     backup().register_undo("restore previous ubuntu expiration",lambda:runner.run(["chage","-E",expiry or "-1","ubuntu"]))
+    runner.run(["chage","-E","1","ubuntu"])
     if old_account_expiry("ubuntu")!="1": raise HardeningError("Account expiration could not be verified")
-    if not verify_new_admin(runner,caller,port): raise HardeningError("Replacement access was not confirmed after expiration; restoring old expiry")
-    print("  ubuntu expired, not deleted. Verify reboot, services and backup restore before selecting the removal option in a new run.")
+    if not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code"): raise HardeningError("Replacement MFA access was not confirmed after expiration; restoring old expiry")
+    record_retirement_expiry(operator,old,"1",force=True)
+    print("  ubuntu expired, not deleted. Current boot ID recorded. Verify reboot, services and backup restore before selecting removal in a new run.")
     return outcome("ubuntu account expired / operator verified replacement","VERIFIED",
                    evidence("Default account","Local expiry date read back from account database; files retained"),
-                   evidence("Replacement administrator","Fresh login and sudo confirmed by operator","OPERATOR"),
+                   evidence("Retirement checkpoint","Matching boot ID and expiry captured; deletion requires another boot"),
+                   evidence("Replacement administrator","Fresh MFA login and sudo confirmed by operator","OPERATOR"),
                    evidence("Provider provisioning","Verify reboot and cloud-init behavior separately","MANUAL"))
 
 
 def personalize_vps(runner: CommandRunner, opts: RunOptions, info: SystemInfo, port: str) -> ModuleOutcome:
     log().section("VPS personalization — local administrator accounts")
     print("  1. Create a personal sudo user with SSH public key and local password")
-    print("  2. Expire the local default ubuntu account (reversible, separate run from replacement user)")
-    print("  3. Remove an already expired ubuntu account (separate run, retains home/files)")
+    print("  2. Expire ubuntu after verified exclusive MFA access (reversible; separate run)")
+    print("  3. Remove expired ubuntu after reboot checks (retains home/files)")
+    print("  4. Finalize personal administrator: permit ONLY this MFA account via SSH")
     print("  0. Skip account changes")
-    choice=selection_prompt("Personalization choice",("0","1","2","3"),"0")
+    choice=selection_prompt("Personalization choice",("0","1","2","3","4"),"0")
     if choice=="1": return create_personal_admin(runner,port)
+    if choice=="4": return finalize_single_admin(runner,opts,info,port)
     if choice in ("2","3"): return retire_ubuntu(runner,opts,info,port,delete=choice=="3")
     return ModuleOutcome("skipped / no account changes")
 
@@ -4887,7 +4953,7 @@ MODULES = {
     "ssh": "Validate and harden effective SSH settings; verify independent login",
     "firewall": "Inspect and configure supported OCI iptables / UFW; preserve other rules",
     "ssh-cleanup": "Explicitly retire an old SSH port and verify host firewall, fresh login and external test",
-    "personalize": "Optional local sudo user creation and staged retirement of default Ubuntu user",
+    "personalize": "Create local sudo admin, finalize exclusive verified MFA SSH access, and retire default Ubuntu user in stages",
     "sysctl": "Apply portable kernel settings (no cloud routing changes)",
     "shared-memory": "Optional existing /dev/shm tmpfs protection with live verification",
     "temporary-mounts": "Optional existing /tmp and /var/tmp tmpfs protection; never create mounts",
@@ -4945,7 +5011,7 @@ BEGINNER_MODULES = {
     "ssh": "Protect remote login. Keep your current port unless necessary; confirm a second key-based sudo login before disabling passwords or root access.",
     "firewall": "Inspect existing rules or add TCP/UDP allows for selected sources. Preserve OCI rules; cloud firewall and host firewall are separate.",
     "ssh-cleanup": "Close a previous SSH port with explicit confirmation, a verified alternative login and timed recovery. Inspect both IP families and separately test outside the VPS.",
-    "personalize": "Create a personal local sudo user; reuse a validated selected existing public key (or keep an existing account's keys) and set a strong sudo password. Keep remote password login disabled. Retire ubuntu only in a later standalone run from the verified new account.",
+    "personalize": "Create a personal local sudo user; reuse a validated selected existing public key (or keep an existing account's keys) and set a strong sudo password. Keep remote password login disabled. After TOTP succeeds, option 4 restricts SSH to the verified personal admin; option 2 expires ubuntu; option 3 requires a later boot and verified recovery before removal. Only standalone runs from the new account.",
     "sysctl": "Apply conservative Linux kernel protection settings; no provider routing changes.",
     "shared-memory": "Protect an existing /dev/shm tmpfs with nodev, nosuid and noexec. Some programs require execution there. Verify live flags and existing fstab only.",
     "temporary-mounts": "Protect only existing separate tmpfs /tmp or /var/tmp; never create a mount or hide files. Application compatibility must be checked.",
@@ -4988,7 +5054,7 @@ def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
     print("  8. Each selected module prints VERIFIED, PRESERVED, REVIEW, SKIPPED, MANUAL or FAILED plus observed checks. OPERATOR identifies your independent confirmation. VERIFIED is scoped to those checks, not compliance. An exit code 4 means corrective review required.")
     print("  9. Check saved state with: sudo python3 v4.2-harden.py --status")
     print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
-    print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, then retire ubuntu in a later standalone run. Never retire your current account.")
+    print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, complete TOTP, then finalize sole-admin SSH access (4), expire ubuntu (2), and after verified reboot remove it (3). Never retire your current account.")
     print("  12. The previous SSH port must stop listening before a migration commits. Menu 9 offers guarded port retirement and firewall editing; verify a fresh login and both ports from another computer. Cloud edits remain manual.")
     print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
     if info is not None:
@@ -5734,7 +5800,7 @@ def build_totp_pam(original,common_auth,user):
     if not any("pam_unix.so" in line for line in common):
         raise HardeningError("Standard local PAM password stack not verified")
     # Keep the original common-auth and all account/session/password rules.
-    new,count=re.subn(r"(?m)^(\s*@include[ \t]+common-auth[ \t]*)$",lambda m:block+m.group(1).lstrip("\n"),base)
+    new,count=re.subn(r"(?m)^([ \t]*@include[ \t]+common-auth[ \t]*)$",lambda m:block+m.group(1),base)
     if count!=1: raise HardeningError("Cannot locate exact SSH PAM common-auth include")
     if existing and new != original:
         raise HardeningError("Existing managed TOTP PAM block is not immediately before common-auth; manual review required")
@@ -5761,7 +5827,17 @@ def ssh_context_values(runner,user,port):
     source=admin_source_cidr() or "127.0.0.1/32"
     addr=str(ipaddress.ip_network(source,strict=False).network_address)
     result=runner.run(["sshd","-T","-C",f"user={user},host=localhost,addr={addr},lport={port}"])
-    return dict(line.split(None,1) for line in result.stdout.splitlines() if len(line.split(None,1))==2)
+    values={}
+    for line in result.stdout.splitlines():
+        parts=line.split(None,1)
+        if len(parts)!=2: continue
+        key,value=parts
+        # sshd -T can print a separate line for each AllowUsers entry.
+        if key=="allowusers" and key in values:
+            values[key]+=" "+value
+        else:
+            values[key]=value
+    return values
 
 
 def mfa_effective(values, enabled):
@@ -5781,20 +5857,46 @@ def totp_secret_file(account):
 
 
 def validate_totp_secret(account):
+    # Upstream google-authenticator and its PAM module can create/replace
+    # the private file with 0400. Both 0400 and 0600 are secure; never chmod,
+    # chown, regenerate or follow links just to satisfy a validation check.
     path=totp_secret_file(account)
-    if not path.exists() and not path.is_symlink(): return False
-    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     try:
-        st=os.fstat(fd)
-        if st.st_uid!=account.pw_uid or stat.S_IMODE(st.st_mode)!=0o600 or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>16384:
-            raise HardeningError("Existing authenticator secret ownership/mode invalid; no overwrite")
-        lines=os.read(fd,16385).decode("ascii").splitlines()
-        if not lines or not re.fullmatch(r"[A-Z2-7]{16,128}",lines[0]) or '" TOTP_AUTH' not in lines:
-            raise HardeningError("Existing authenticator secret is not a verified TOTP enrollment")
-        # The file is only inspected, never logged/backed up or printed again.
-        return True
+        homefd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    except OSError as exc:
+        raise HardeningError("Authenticator home could not be securely opened") from exc
+    try:
+        home_st=os.fstat(homefd)
+        if home_st.st_uid!=account.pw_uid or home_st.st_mode&0o022:
+            raise HardeningError("Authenticator home must belong to the selected account and not be group/other writable")
+        try:
+            fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=homefd)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise HardeningError("Authenticator secret could not be safely opened; inspect path locally") from exc
+        try:
+            st=os.fstat(fd)
+            mode=stat.S_IMODE(st.st_mode)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:
+                raise HardeningError("Authenticator secret must be a regular file with one link; no overwrite")
+            if st.st_uid!=account.pw_uid:
+                raise HardeningError("Authenticator secret owner is not the selected administrator; no overwrite")
+            if mode not in (0o400,0o600):
+                raise HardeningError(f"Authenticator secret permissions {mode:04o} rejected; expected 0400 or 0600; no overwrite")
+            if not 0<st.st_size<=16384:
+                raise HardeningError("Authenticator secret size invalid; no overwrite")
+            try:
+                lines=os.read(fd,16385).decode("ascii").splitlines()
+            except UnicodeError:
+                raise HardeningError("Authenticator secret has invalid encoding; no overwrite") from None
+            if not lines or not re.fullmatch(r"[A-Z2-7]{16,128}",lines[0]) or '" TOTP_AUTH' not in lines:
+                raise HardeningError("Existing authenticator secret is not a verified TOTP enrollment")
+            return True
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(homefd)
 
 
 def choose_totp_account(runner,label,default=None):
@@ -5807,7 +5909,9 @@ def choose_totp_account(runner,label,default=None):
 
 def mfa_login_check(user,port,factor):
     print(f"  From a NEW terminal (disable connection reuse): ssh -o ControlMaster=no -o ControlPath=none -p {port} {user}@<VPS-address>")
-    print("  Verify the "+factor+" login and run sudo -v; sudo id -u. Keep original and fallback sessions open.")
+    print("  If an authenticator code was just used, wait for the next fresh code before connecting.")
+    print("  Verify the "+factor+" login and run: whoami; sudo -k; sudo -v; sudo id -u")
+    print("  Confirm the correct user and sudo id 0. Keep your active working session and recovery console open.")
     return prompt_yes_no("Did the independent login and sudo succeed with the requested authentication?",default=False)
 
 
@@ -5820,11 +5924,175 @@ def verify_root_config(path):
         raise HardeningError("Nonstandard/non-root-owned or writable SSH/PAM configuration")
 
 
+def read_totp_configuration(user):
+    for path in (PAM_SSHD,PAM_COMMON_AUTH,SSH_CONFIG_MAIN):
+        verify_root_config(path)
+    dropins=[]
+    for path in sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf")):
+        verify_root_config(path)
+        dropins.append(path.read_text())
+    pam,pam_existing=build_totp_pam(PAM_SSHD.read_text(),PAM_COMMON_AUTH.read_text(),user)
+    ssh,ssh_existing=build_totp_sshd(SSH_CONFIG_MAIN.read_text(),dropins,user)
+    if pam_existing!=ssh_existing:
+        raise HardeningError("Partial/custom existing MFA configuration; review manually")
+    return pam,ssh,ssh_existing
+
+
+def single_admin_file():
+    return SSH_CONFIG_DROPIN_DIR/"01-vps-hardening-sole-admin.conf"
+
+
+def single_admin_content(user):
+    if not valid_personal_username(user):
+        raise HardeningError("Sole SSH administrator must be an eligible personal account, not a default/system user")
+    return "# VPS Hardening managed sole SSH administrator\nAllowUsers "+user+"\n"
+
+
+def verify_root_ssh_directory():
+    if SSH_CONFIG_DROPIN_DIR.is_symlink() or not SSH_CONFIG_DROPIN_DIR.is_dir():
+        raise HardeningError("Unverified SSH drop-in directory")
+    directory=SSH_CONFIG_DROPIN_DIR.stat()
+    if directory.st_uid!=0 or directory.st_mode&0o022:
+        raise HardeningError("SSH drop-in directory is not securely root controlled")
+
+
+def verify_no_other_allowusers(user):
+    """Refuse to extend or override custom access policy. AllowUsers is additive."""
+    managed=single_admin_file()
+    verify_root_ssh_directory()
+    for path in [SSH_CONFIG_MAIN,*sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf"))]:
+        verify_root_config(path)
+        content=path.read_text()
+        if path==managed:
+            if content!=single_admin_content(user):
+                raise HardeningError("Existing sole-admin SSH policy differs; refusing replacement")
+            continue
+        for raw in content.splitlines():
+            directive=raw.split("#",1)[0].strip()
+            if re.match(r"(?i)^AllowUsers(?:\s|=)",directive):
+                raise HardeningError("Existing unmanaged AllowUsers policy; inspect and reconcile manually, not overwritten")
+
+
+def exclusive_admin_policy(runner,user,port):
+    path=single_admin_file()
+    if not path.exists() and not path.is_symlink():
+        return False
+    verify_root_config(path)
+    if path.read_text()!=single_admin_content(user):
+        raise HardeningError("Sole-admin SSH configuration is not the selected user's managed policy")
+    verify_no_other_allowusers(user)
+    for name in (user,"root","ubuntu"):
+        if name=="ubuntu" and local_account("ubuntu") is None:
+            continue
+        values=ssh_context_values(runner,name,port)
+        if values.get("allowusers","").split()!=[user]:
+            return False
+        if name==user and not mfa_effective(values,True):
+            return False
+    return True
+
+
+def require_managed_totp(runner,account,port):
+    if not sshd_test(runner):
+        raise HardeningError("SSH configuration syntax is not verified")
+    _,_,existing=read_totp_configuration(account.pw_name)
+    if not existing or not mfa_effective(ssh_context_values(runner,account.pw_name,port),True):
+        raise HardeningError("Complete and verify managed SSH key-plus-TOTP for the replacement administrator first")
+    if not pam_totp_module_available() or not validate_totp_secret(account):
+        raise HardeningError("Authenticator module or owner-only enrollment missing")
+    cfg,live=verified_ssh_ports(runner)
+    if cfg!={str(port)} or not cfg<=live:
+        raise HardeningError("Retained SSH port/configuration/listener not verified")
+    verify_managed_ssh_listeners(runner,cfg,ssh_activation_mode(runner))
+
+
+def finalize_single_admin(runner,opts,info,port):
+    global _NETWORK_GUARD
+    log().section("Finalize sole personal SSH administrator")
+    if opts.modules!="personalize":
+        raise HardeningError("Run --modules personalize alone from the personal administrator")
+    caller=os.environ.get("SUDO_USER","")
+    account=local_account(caller) if caller else None
+    if not account or account.pw_uid<1000 or not valid_personal_username(caller) or account.pw_name!=caller:
+        raise HardeningError("Log in directly as the replacement personal sudo account first")
+    if "sudo" not in runner.run(["id","-nG",caller]).stdout.split():
+        raise HardeningError("Replacement account is not a verified local sudo administrator")
+    require_managed_totp(runner,account,port)
+    verify_no_other_allowusers(caller)
+    if single_admin_file().exists() or single_admin_file().is_symlink():
+        if not exclusive_admin_policy(runner,caller,port):
+            raise HardeningError("Existing single-admin policy does not match effective configuration")
+        if not mfa_login_check(caller,port,"fresh SSH key PLUS authenticator code"):
+            return outcome("existing sole-admin access not independently confirmed","REVIEW")
+        return outcome("sole-admin SSH policy already active / fresh MFA login confirmed","PRESERVED",
+                       evidence("Exclusive SSH policy","Only the selected personal MFA account is permitted"),
+                       evidence("Independent login and sudo","Confirmed by operator","OPERATOR"))
+    print("  This will deny NEW SSH sessions for every account except your personal MFA administrator.")
+    print("  Existing sessions, local console logins and system/service accounts are not forcibly removed.")
+    print("  SSH port, firewall and cloud policies remain unchanged. Review any SSH-based automation first.")
+    print("  You MUST have a tested serial console login as the personal administrator with local password and sudo.")
+    print("  A console that only works via ubuntu is not sufficient. Keep this console, a verified snapshot and recovery codes ready.")
+    if not prompt_yes_no("Have you tested that personal console login and sudo, and made a recoverable snapshot independent of ubuntu?",default=False):
+        return outcome("skipped / console and snapshot not verified","SKIPPED")
+    if not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code"):
+        return outcome("skipped / personal MFA login and sudo not verified","SKIPPED")
+    if not prompt_yes_no("Allow only this personal administrator over SSH (blocks other SSH users and automation)?",default=False):
+        return outcome("skipped / exclusive access declined","SKIPPED")
+    bm=backup()
+    guard=NetworkGuard(runner,bm,auth_only=True)
+    try:
+        guard.arm()
+    except BaseException:
+        runner.run(["systemctl","stop",guard.unit+".timer"],check=False)
+        raise
+    try:
+        _NETWORK_GUARD=guard
+        ssh_marker("ssh-config.changed")
+        atomic_write(single_admin_file(),single_admin_content(caller),0o644)
+        if not sshd_test(runner) or not exclusive_admin_policy(runner,caller,port):
+            raise HardeningError("Exclusive SSH allowlist/effective MFA verification failed")
+        activate_ssh_configuration(runner,{str(port)},listener_change=False)
+        if not exclusive_admin_policy(runner,caller,port):
+            raise HardeningError("Exclusive access policy could not be verified after reload")
+        print("  Wait for a new authenticator code if the previous code was just used.")
+        if not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code after access restriction"):
+            raise HardeningError("Fresh sole-administrator MFA login not confirmed")
+        if local_account("ubuntu") is not None:
+            print("  From a new terminal, test the former default Ubuntu SSH login ONCE with its known valid key.")
+            print(f"    ssh -o ControlMaster=no -o ControlPath=none -o PreferredAuthentications=publickey -p {port} ubuntu@<VPS-address>")
+            print("  It must be refused. Do not repeat attempts (Fail2ban can ban your source).")
+            if not prompt_yes_no("Was a fresh ubuntu SSH login denied?",default=False):
+                raise HardeningError("Default-account SSH denial was not confirmed")
+        guard.confirm()
+    except BaseException:
+        _NETWORK_GUARD=None
+        try:
+            restored=guard.recover()
+        except Exception:
+            restored=False
+        finally:
+            # Independent helper owns auth recovery. Never overwrite its result
+            # with the generic module rollback.
+            bm.commit()
+        if not restored:
+            log().err_ui(f"Sole-admin recovery incomplete; use provider console and {guard.path}")
+        raise
+    finally:
+        _NETWORK_GUARD=None
+    print("  Personal MFA administrator is now the only allowed SSH account. Existing ubuntu sessions are not killed.")
+    print("  Close ubuntu sessions; choose personalization option 2 to expire it. Verify reboot before option 3 removes it.")
+    return outcome("sole personal MFA administrator allowed via SSH; old account retained for staged removal","VERIFIED",
+                   evidence("Exclusive SSH policy","Exact managed AllowUsers entry; effective key plus TOTP checked"),
+                   evidence("Independent login and sudo","Selected administrator confirmed after reload","OPERATOR"),
+                   evidence("Existing default SSH login","Denied by effective allowlist and test when account present","OPERATOR"),
+                   evidence("Recovery","Independent personal console and snapshot confirmed before commit","OPERATOR"))
+
+
 def setup_totp(runner,opts,info,port,notifier):
     global _NETWORK_GUARD
     log().section("Per-user SSH two-factor authentication (key + authenticator code)")
     print("  Affects one existing local sudo account only; no global MFA, no SSH password login, no changes to sudo PAM.")
-    print("  Requires a second unaffected local sudo administrator, tested console and snapshot. Never share setup QR/secret or recovery codes.")
+    print("  Initial activation requires a second unaffected local sudo administrator, tested console and snapshot. Existing sole-admin MFA is verified without a second SSH login. Never share setup QR/secret or recovery codes.")
     if not prompt_yes_no("Configure SSH TOTP for a selected local administrator?",default=False):
         return outcome("skipped / TOTP declined","SKIPPED")
     ssh_activation_mode(runner)
@@ -5835,18 +6103,21 @@ def setup_totp(runner,opts,info,port,notifier):
     verify_managed_ssh_listeners(runner,cfg,ssh_activation_mode(runner))
     invoking=os.environ.get("SUDO_USER")
     target=choose_totp_account(runner,"Administrator to protect with TOTP",invoking if invoking and mfa_username(invoking) and invoking!="ubuntu" else None)
+    pam,ssh,ssh_existing=read_totp_configuration(target.pw_name)
+    if single_admin_file().exists() or single_admin_file().is_symlink():
+        if not ssh_existing:
+            raise HardeningError("Sole-admin access policy present without managed MFA; review via console")
+        require_managed_totp(runner,target,port)
+        if not exclusive_admin_policy(runner,target.pw_name,port):
+            raise HardeningError("Sole-admin policy mismatch; review via console")
+        if not mfa_login_check(target.pw_name,port,"existing SSH key plus fresh authenticator code"):
+            return outcome("existing sole-admin MFA login not confirmed","REVIEW")
+        return outcome("existing sole administrator MFA policy and fresh login verified","PRESERVED",
+                       evidence("Effective MFA and access policy","Only selected administrator permitted via SSH; key plus PAM code required"),
+                       evidence("Independent MFA login and sudo","Confirmed by operator","OPERATOR"))
     fallback=choose_totp_account(runner,"Different unaffected recovery administrator",invoking if invoking and mfa_username(invoking) and invoking!=target.pw_name else None)
     if target.pw_name==fallback.pw_name:
         raise HardeningError("TOTP recovery administrator must be a different account")
-    for path in (PAM_SSHD,PAM_COMMON_AUTH,SSH_CONFIG_MAIN):
-        verify_root_config(path)
-    dropins=[]
-    for path in sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf")):
-        verify_root_config(path)
-        dropins.append(path.read_text())
-    pam,pam_existing=build_totp_pam(PAM_SSHD.read_text(),PAM_COMMON_AUTH.read_text(),target.pw_name)
-    ssh,ssh_existing=build_totp_sshd(SSH_CONFIG_MAIN.read_text(),dropins,target.pw_name)
-    if pam_existing!=ssh_existing: raise HardeningError("Partial/custom existing MFA configuration; review manually")
     if not mfa_effective(ssh_context_values(runner,target.pw_name,port),ssh_existing) or not mfa_effective(ssh_context_values(runner,fallback.pw_name,port),False):
         raise HardeningError("Effective key-only/MFA policy or provider-managed keys conflict; no configuration changed")
     if not mfa_login_check(fallback.pw_name,port,"unaffected recovery key"):
@@ -5919,6 +6190,7 @@ def setup_totp(runner,opts,info,port,notifier):
         raise
     finally:
         _NETWORK_GUARD=None
+    print("  To retire the default admin: connect as the selected MFA administrator, test serial-console password/sudo, then run --modules personalize and choose 4. Expiry and deletion remain separate.")
     return outcome("per-user SSH key + TOTP enforced; independent recovery access verified","VERIFIED",
         evidence("Enrollment","Owner-only TOTP file verified; existing secret retained if present"),
         evidence("Effective SSH MFA","Selected account requires SSH public key and PAM keyboard-interactive; fallback retains key-only policy"),

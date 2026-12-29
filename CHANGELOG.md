@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.2.8 — TOTP enrollment correction and sole-admin finalization
+
+- Accept both secure 0400 and 0600 Google Authenticator enrollment file modes. Check protected home, owner, regular file, one link, size and TOTP content without printing it; refuse links and permissive modes without alteration. Reuse valid enrollment. Preserve blank lines in PAM generation and support verification after the fallback user has been retired.
+- Add personalization option 4: exact global SSH AllowUsers for the personal managed-MFA administrator after personal serial-console/password/sudo and snapshot confirmation. Refuse custom conflicting allowlists, validate effective MFA/allowlist and unchanged port, verify positive personal MFA and negative default login, and commit only after confirmation under independent auth-only rollback.
+- Gate Ubuntu expiry/deletion on verified managed MFA and exclusive SSH access, personal console recovery, no default-account processes, expiry receipt and a changed boot ID before irreversible removal. Preserve home/files; no cloud IAM/provisioning changes.
+- 206 isolated regression tests pass (21 added). Live OCI acceptance of the fixed enrollment, MFA, exclusive access and staged account removal remains pending.
+
 ## v4.2.7 — Telegram pairing, scoped SSH MFA and failure isolation
 
 - Parse and classify Telegram API errors without raw token, URL or server response disclosure. A valid token alone does not establish message delivery. Auto-pair an exact challenge in the user's private chat, verify the accepted destination, retry a corrected destination without token reentry, and save only after accepted message. Optional private read-only bot validates a fresh /help reply separately; no privileged commands/log access.
