@@ -304,7 +304,7 @@ class PersonalizationAndCleanupTests(Base):
             with self.assertRaises(h.HardeningError): h.hidden_input("secret")
 
     def test_telegram_failed_verification_is_not_saved(self):
-        with mock.patch.object(h.TelegramConfig,"load",return_value=None),              mock.patch.object(h.TelegramConfig,"save",side_effect=AssertionError("unverified credential saved")),              mock.patch.object(h.TelegramNotifier,"verify_token",return_value=False),              mock.patch.object(h,"prompt_yes_no",return_value=True),              mock.patch.object(h,"hidden_input",side_effect=["123456789:"+"X"*35,"123456"]), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(h.TelegramConfig,"load",return_value=None),              mock.patch.object(h.TelegramConfig,"save",side_effect=AssertionError("unverified credential saved")),              mock.patch.object(h.TelegramNotifier,"verify_token",return_value=False),              mock.patch.object(h,"prompt_yes_no",return_value=True),              mock.patch.object(h,"telegram_credentials",return_value=("123456789:"+"X"*35,"123456")), contextlib.redirect_stdout(io.StringIO()):
             result=h.setup_telegram(mock.Mock(),h.RunOptions(),h.SystemInfo())
         self.assertEqual(result.status,"failed verification / not saved")
 
@@ -363,7 +363,7 @@ class FinalStabilizationTests(Base):
             o._ssh_port="29872";o._ssh_previous_port="22"
             return h.outcome("SSH test verified","VERIFIED",h.evidence("SSH","Fixture verified"))
         guard=mock.Mock()
-        with mock.patch.object(h,"current_ssh_port",return_value="22"),mock.patch.object(h,"init_backup",return_value=mock.Mock()),mock.patch.object(h,"NetworkGuard",return_value=guard),mock.patch.object(h,"harden_ssh",side_effect=migrated),mock.patch.object(h,"cleanup_old_ssh",return_value="specific stale rules removed / cloud review required") as clean,mock.patch.object(h,"require_local_port_closure") as check,mock.patch.object(h,"external_port_observation",return_value="not tested"),mock.patch.object(h,"record_ssh_migration") as save,contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(h,"current_ssh_port",return_value="22"),mock.patch.object(h,"init_backup",return_value=mock.Mock()),mock.patch.object(h,"NetworkGuard",return_value=guard),mock.patch.object(h,"harden_ssh",side_effect=migrated),mock.patch.object(h,"retire_ssh_port",return_value=(h.outcome("checked","REVIEW"),{"old_port":"22","new_port":"29872","local_closed":True,"host_cleanup":"checked","external_observation":"not tested"})) as clean,mock.patch.object(h,"verified_ssh_ports",return_value=({"29872"},{"29872"})),mock.patch.object(h,"require_local_port_closure") as check,mock.patch.object(h,"external_port_observation",return_value="not tested"),mock.patch.object(h,"record_ssh_migration") as save,contextlib.redirect_stdout(io.StringIO()):
             port,result=h._run_network(runner,opts,h.SystemInfo(),["ssh"],mock.Mock())
         self.assertEqual(port,"29872");self.assertEqual(clean.call_args.args[-1],"22");check.assert_called_with(runner,"22","29872");guard.confirm.assert_called_once();save.assert_called_once();self.assertEqual(result[0]["migration"]["external_observation"],"not tested")
 

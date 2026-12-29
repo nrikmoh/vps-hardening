@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2.4
+VPS Hardening Script v4.2.5
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -25,10 +25,19 @@ import contextlib
 import dataclasses
 import datetime as _dt
 import enum
-import fcntl
-import pwd
+try:
+    import fcntl
+    import pwd
+except ImportError:
+    fcntl = pwd = None
 import uuid
 import getpass
+import select
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = tty = None
 import warnings
 import ipaddress
 import json
@@ -55,7 +64,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.4"
+SCRIPT_VERSION = "4.2.5"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -184,7 +193,9 @@ def checked_result(name: str, result: ModuleOutcome, seconds: float) -> dict:
 def show_module_result(result: dict) -> None:
     for check in result.get("verification", []):
         print(f"    [{check['status']}] {check['control']}: {check['detail']}")
-    print(f"  [{result.get('state','REVIEW')}] {result['module']}: {result['status']}")
+    state=result.get("state","REVIEW")
+    colour=Colour.GREEN if state in ("VERIFIED","PRESERVED") else Colour.RED if state=="FAILED" else Colour.YELLOW if state=="REVIEW" else Colour.CYAN
+    print(c(f"  [{state}]",colour)+f" {result['module']}: {result['status']}")
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +740,126 @@ def hidden_input(prompt: str) -> str:
             raise HardeningError("Hidden terminal input unavailable; refusing to read a credential or key") from exc
 
 
+class CredentialCancelled(Exception):
+    pass
+
+
+def masked_terminal_input(prompt: str) -> str:
+    """Read from the controlling TTY; show stars, never credential bytes."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        raise HardeningError("No controlling terminal; use a private credential file.") from exc
+    original = None
+    data = bytearray()
+    pasted = False
+    overflow = False
+    try:
+        original = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        os.write(fd, prompt.encode() + b"\x1b[?2004h")
+        while True:
+            char = os.read(fd, 1)
+            if not char:
+                raise CredentialCancelled()
+            if char == b"\x1b":
+                sequence = char
+                while len(sequence) < 6 and select.select([fd], [], [], 0.08)[0]:
+                    sequence += os.read(fd, 1)
+                    if sequence in (b"\x1b[200~", b"\x1b[201~"):
+                        break
+                if sequence == b"\x1b[200~":
+                    pasted = True
+                    continue
+                if sequence == b"\x1b[201~":
+                    pasted = False
+                    continue
+                raise CredentialCancelled()
+            if char in (b"\r", b"\n") and not pasted:
+                if overflow:
+                    raise HardeningError("Credential too long; retry or use a private file.")
+                return data.decode("ascii").strip()
+            if char == b"\x04" and not pasted:
+                raise CredentialCancelled()
+            if char in (b"\x08", b"\x7f") and not pasted:
+                if data:
+                    data.pop()
+                    os.write(fd, b"\b \b")
+                continue
+            if char == b"\x15" and not pasted:
+                os.write(fd, b"\b \b" * len(data))
+                data.clear()
+                overflow = False
+                continue
+            # Reject non-ASCII and embedded line breaks rather than silently
+            # changing a pasted secret. Bracketed paste never submits a prompt.
+            if char[0] > 127 or (char[0] < 32 and char not in (b"\r", b"\n")):
+                overflow = True
+                continue
+            if len(data) >= 512:
+                overflow = True
+                continue
+            data.extend(char)
+            os.write(fd, b"*")
+    finally:
+        try:
+            if original is not None:
+                termios.tcsetattr(fd, termios.TCSAFLUSH, original)
+            os.write(fd, b"\x1b[?2004l\n")
+        finally:
+            os.close(fd)
+
+
+def read_telegram_credentials_file(path: pathlib.Path) -> tuple[str, str]:
+    # Refuse symlinks, pipes, shared files and unexpectedly large input.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_size > 1024:
+            raise HardeningError("Credential file must be root-owned, regular, mode 0600, and at most 1024 bytes.")
+        lines = os.read(fd, 1025).decode("ascii").splitlines()
+        if len(lines) != 2:
+            raise HardeningError("Credential file must contain exactly two lines.")
+        return tuple(line.strip() for line in lines)
+    finally:
+        os.close(fd)
+
+
+def telegram_credentials() -> Optional[tuple[str, str]]:
+    print("  Ctrl+Shift+V / right-click to paste in most SSH terminals.")
+    print("  Stars show input received; Enter submits, Backspace edits, Esc cancels.")
+    for attempt in range(3):
+        print("\n  [1] Masked input (recommended)    [2] Classic invisible input")
+        print("  [3] Private two-line file        [0] Skip Telegram and continue")
+        method = selection_prompt("Credential method", ("0","1","2","3"), "1")
+        if method == "0":
+            return None
+        try:
+            if method == "3":
+                print("  In a separate root terminal: umask 077; nano /root/vps-telegram-input.txt")
+                print("  Line 1 = bot token; line 2 = numeric chat ID. Save, chmod 600, and remove after setup.")
+                path = pathlib.Path(prompt_input("Root-owned credential file", default="/root/vps-telegram-input.txt"))
+                token, chat_id = read_telegram_credentials_file(path)
+            else:
+                reader = masked_terminal_input if method == "1" else hidden_input
+                token = reader("  Bot token: ")
+                if not token:
+                    return None
+                if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{30,}", token):
+                    print("  Invalid token format. Copy only the token from BotFather (no quotes or spaces).")
+                    continue
+                chat_id = reader("  Numeric chat ID: ")
+            if re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{30,}", token) and re.fullmatch(r"-?[0-9]+", chat_id):
+                return token, chat_id
+            print("  Invalid token or chat ID; values were not displayed or saved.")
+        except CredentialCancelled:
+            return None
+        except (OSError, UnicodeError, HardeningError):
+            print("  Credential input unavailable or invalid; try another method. No new credentials saved.")
+    print("  Three unsuccessful attempts; skipping Telegram. You can run this module again later.")
+    return None
+
+
 def require_root() -> None:
     if os.geteuid() != 0:
         msg = "This script must be run as root (use sudo)."
@@ -1262,17 +1393,10 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
     print("    3. Send /start to your new bot so it can message you.")
     print()
 
-    while True:
-        token = hidden_input("Bot token: ")
-        if re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", token):
-            break
-        print(c("      Invalid token format.", Colour.RED))
-
-    while True:
-        chat_id = hidden_input("Numeric chat ID (hidden to protect accidental secret paste): ")
-        if re.fullmatch(r"-?\d+", chat_id):
-            break
-        print(c("      Chat ID must be numeric. If you accidentally exposed a bot token elsewhere, rotate it via BotFather.", Colour.RED))
+    credentials = telegram_credentials()
+    if credentials is None:
+        return outcome("skipped / credential input cancelled or invalid", "SKIPPED", notifier=TelegramNotifier(None, runner))
+    token, chat_id = credentials
 
     cfg = TelegramConfig(
         token=token,
@@ -1841,14 +1965,20 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
 
 def listening_ports(output: str) -> set[str]:
     """Parse ss -H -ltn, local endpoint only (not the remote endpoint)."""
-    ports = set()
+    return {port for port, _ in tcp_listener_rows(output)}
+
+
+def tcp_listener_rows(output: str) -> list[tuple[str, str]]:
+    rows = []
     for line in output.splitlines():
         fields = line.split()
-        if len(fields) >= 5 and fields[0] == "LISTEN":
-            match = re.search(r":(\d+)$", fields[3])
-            if match:
-                ports.add(match.group(1))
-    return ports
+        offset = 1 if fields and fields[0] == "LISTEN" else 0
+        if len(fields) < offset + 4 or not all(x.isdigit() for x in fields[offset:offset+2]):
+            continue
+        match = re.search(r":([0-9]+)$", fields[offset+2])
+        if match:
+            rows.append((match.group(1), line))
+    return rows
 
 
 def require_local_port_closure(runner: CommandRunner, old: str, new: str) -> None:
@@ -1994,13 +2124,306 @@ def ensure_ufw_installed(runner: CommandRunner) -> None:
     ])
 
 
+def verified_ssh_ports(runner: CommandRunner) -> tuple[set[str], set[str]]:
+    return (set(re.findall(r"^port ([0-9]+)$", runner.run(["sshd","-T"]).stdout,re.M)),
+            listening_ports(runner.run(["ss","-H","-ltn"]).stdout))
+
+
+def fresh_admin_login(port: str, phase: str) -> bool:
+    print(f"  {phase}: open a NEW terminal: ssh -p {port} <username>@<VPS-address>")
+    print("  Verify key login and sudo; keep the original session and provider console available.")
+    return prompt_yes_no("Did this fresh login and administrative access succeed?", default=False)
+
+
+def persist_input_rule(runner, binary, path, rule_line, *, deny=True):
+    """Edit only the intended INPUT rule in an existing persistence file."""
+    if not path.is_file() or path.is_symlink() or not runner.exists(binary+"-restore"):
+        return False
+    original = path.read_text()
+    lines = original.splitlines()
+    try:
+        start = lines.index("*filter")
+        end = lines.index("COMMIT", start+1)
+    except ValueError:
+        return False
+    if not any(line.startswith(":INPUT ") for line in lines[start:end]):
+        return False
+    # iptables -S emits the canonical runtime syntax (including implicit -m tcp).
+    # Insert it before other INPUT rules without saving transient Fail2ban chains.
+    section = [line for line in lines[start+1:end] if line != rule_line]
+    if deny:
+        offset = next((i for i,line in enumerate(section) if line.startswith("-A INPUT ")),len(section))
+    else:
+        offset = next((i for i,line in enumerate(section) if terminal_input_deny(line)),len(section))
+    section.insert(offset,rule_line)
+    updated = "\n".join(lines[:start+1]+section+lines[end:])+"\n"
+    if not runner.run([binary+"-restore","--test"],input_text=updated,check=False).ok:
+        return False
+    if original != updated:
+        atomic_write(path,updated,0o600)
+    # Verify both file read-back and that it is first in the persisted INPUT chain.
+    if path.read_text() != updated:
+        raise HardeningError("Firewall persistence read-back failed")
+    return runner.capture(["systemctl","is-enabled","netfilter-persistent"]).strip() == "enabled"
+
+
+def terminal_input_deny(line: str) -> bool:
+    return bool(re.fullmatch(r"-A INPUT -j (?:DROP|REJECT)(?: --reject-with [a-z0-9-]+)?",line))
+
+
+def first_old_port_drop(output: str, port: str) -> bool:
+    line=next((x for x in output.splitlines() if x.startswith("-A INPUT ")), "")
+    return line==f"-A INPUT -p tcp -m tcp --dport {port} -m conntrack --ctstate NEW -j DROP"
+
+
+def raw_input_rule(runner, binary, port, proto, source, deny=False):
+    """Insert a retirement deny first or allow before terminal deny; preserve other rules."""
+    if not runner.exists(binary):
+        return evidence(binary,"Family backend unavailable; inspect manually","REVIEW")
+    if _NETWORK_GUARD is not None:
+        snapshot=_NETWORK_GUARD.path/(binary+".save")
+        if not snapshot.is_file() or "*filter\n" not in snapshot.read_text():
+            return evidence(binary,"Recoverable filter-table snapshot unavailable; no rule applied","REVIEW")
+    args = ["-p",proto]
+    if source and ipaddress.ip_network(source,strict=False).prefixlen != 0:
+        args += ["-s",source]
+    args += ["-m",proto,"--dport",port]
+    if deny:
+        args += ["-m","conntrack","--ctstate","NEW","-j","DROP"]
+    else:
+        args += ["-j","ACCEPT"]
+    prefix = [binary,"-w","5"]
+    # -C alone does not establish order. Keep protective rules ahead of a
+    # new allow; only retirement denies must precede all INPUT rules.
+    def rules():
+        return [line for line in runner.run(prefix+["-S","INPUT"]).stdout.splitlines()
+                if line.startswith("-A INPUT ")]
+    def matches(line):
+        try:
+            actual = shlex.split(line)
+            # -S can normalize the source before the protocol.
+            def pairs(values):
+                if len(values)%2: return []
+                result = list(zip(values[::2],values[1::2]))
+                return sorted((k,str(ipaddress.ip_network(v,strict=False)) if k=="-s" else v) for k,v in result)
+            return actual[:2]==["-A","INPUT"] and pairs(actual[2:])==pairs(args)
+        except (ValueError,TypeError):
+            return False
+    def placement(lines):
+        if deny:
+            return (lines[0] if lines and matches(lines[0]) else None),1
+        limit=next((i for i,line in enumerate(lines) if terminal_input_deny(line)),len(lines))
+        return next((line for line in lines[:limit] if matches(line)),None),limit+1
+    line,index=placement(rules())
+    if not line:
+        runner.run(prefix+["-I","INPUT",str(index),*args])
+    line,_=placement(rules())
+    if not line or not runner.run(prefix+["-C","INPUT",*args],check=False).ok:
+        raise HardeningError(f"{binary} INPUT rule verification failed")
+    path = IPTABLES_RULES_V4 if binary=="iptables" else pathlib.Path("/etc/iptables/rules.v6")
+    persistent = persist_input_rule(runner,binary,path,line,deny=deny)
+    action = "DROP new TCP connections" if deny else f"ALLOW {proto.upper()}"
+    position = "First INPUT rule" if deny else "INPUT rule before terminal deny (earlier rules retained)"
+    return evidence(binary,f"{position} verified: {action} port {port}; "
+        + ("existing persistence file validated and service enabled" if persistent else "live only; boot persistence not verified"),
+        "VERIFIED" if persistent else "REVIEW")
+
+
+def ufw_family_rule(runner, port, proto, source, deny=False):
+    # UFW maintains its own on-disk rules. Inspect numbered effective user
+    # rules; do not infer entire packet-path or cloud accessibility from them.
+    if _NETWORK_GUARD is not None:
+        ipv6=pathlib.Path("/etc/default/ufw")
+        families_to_snapshot=["iptables"]
+        if ipv6.is_file() and re.search(r"(?mi)^IPV6=yes\s*$",ipv6.read_text()):
+            families_to_snapshot.append("ip6tables")
+        for binary in families_to_snapshot:
+            snapshot=_NETWORK_GUARD.path/(binary+".save")
+            if not snapshot.is_file() or "*filter\n" not in snapshot.read_text():
+                raise HardeningError("UFW rule edit refused: recoverable filter table unavailable")
+    cmd = ["ufw"] + (["insert","1","deny"] if deny else ["allow"]) + ["from",source or "any","to","any","port",port,"proto",proto]
+    def inspection():
+        report = runner.run(["ufw","status","numbered"]).stdout
+        if "Status: active" not in report:
+            raise HardeningError("UFW is not active")
+        rows = [m.group(1).strip() for m in re.finditer(r"(?m)^\s*\[\s*\d+\]\s+(.+)$",report)]
+        results = {}
+        for row in rows:
+            family = 6 if "(v6)" in row else 4
+            results.setdefault(family,[]).append(row.replace("(v6)","").strip())
+        return results
+    families = [ipaddress.ip_network(source,strict=False).version] if source else [4,6]
+    def matches(row):
+        fields = re.split(r"\s{2,}",row or "")
+        if len(fields)<3 or fields[0]!=f"{port}/{proto}" or fields[1]!=("DENY IN" if deny else "ALLOW IN"):
+            return False
+        actual = fields[2].split("#",1)[0].strip()
+        if not source or ipaddress.ip_network(source,strict=False).prefixlen==0:
+            return actual=="Anywhere"
+        try:
+            return ipaddress.ip_network(actual,strict=False)==ipaddress.ip_network(source,strict=False)
+        except ValueError:
+            return False
+    def verified_family(report,family):
+        rows=report.get(family,[])
+        return any(matches(row) for row in (rows[:1] if deny else rows))
+    before=inspection()
+    if not all(verified_family(before,family) for family in families):
+        # UFW may treat an existing identical rule as a duplicate instead
+        # of repositioning it. In that case refuse to claim precedence.
+        runner.run(cmd)
+    after=inspection()
+    checks=[]
+    for family in families:
+        if not verified_family(after,family):
+            if family==6 and not source and family not in after:
+                checks.append(evidence("UFW IPv6","No IPv6 user rule verified; review IPv6 configuration","REVIEW"))
+                continue
+            raise HardeningError(f"UFW IPv{family} requested user rule/order not verified")
+        checks.append(evidence(f"UFW IPv{family}",f"{'First user rule' if deny else 'User rule (earlier rules retained)'} verified: {'DENY' if deny else 'ALLOW'} {proto.upper()}/{port}; external access separate"))
+    return checks
+
+
+def repair_old_ssh_listener(runner, old, active):
+    configured, live = verified_ssh_ports(runner)
+    if old not in live and old not in configured:
+        return True
+    if old in live:
+        rows=[row for port,row in tcp_listener_rows(runner.run(["ss","-H","-ltnp"]).stdout) if port==old]
+        owners=[set(re.findall(r'\("([^"]+)",pid=',row)) for row in rows]
+        if not owners or any(not owner or not owner <= {"sshd","sshd-session","systemd"} for owner in owners) or len(rows)<1:
+            print("  Old port owner is unknown or not OpenSSH. No service will be stopped.")
+            return False
+        if any("systemd" in owner for owner in owners):
+            listen=runner.capture(["systemctl","show","-p","Listen","--value","ssh.socket"])
+            if not ssh_socket_active(runner) or not re.search(r"(?:^|\s)(?:\S+:)?"+re.escape(old)+r"\s+\(Stream\)",listen):
+                print("  systemd socket ownership is not confirmed; no service will be stopped.")
+                return False
+    if old in configured:
+        # Only exact Port directives in standard files; arbitrary includes,
+        # ListenAddress and Match policies require manual review.
+        edits=[]
+        for path in [SSH_CONFIG_MAIN,*sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf"))]:
+            if not path.is_file() or path.is_symlink(): continue
+            original=path.read_text()
+            updated=re.sub(r"(?mi)^(\s*)Port[ \t]+"+re.escape(old)+r"[ \t]*(?:#.*)?$",r"\1# VPS Hardening: retired Port "+old,original)
+            if updated!=original: edits.append((path,updated))
+        if not edits:
+            print("  Old effective port is set outside recognized Port directives; review SSH configuration.")
+            return False
+        for path,updated in edits: atomic_write(path,updated)
+        cfg,_=verified_ssh_ports(runner)
+        if old in cfg or active not in cfg or not sshd_test(runner):
+            raise HardeningError("SSH retirement configuration verification failed")
+    if old in live:
+        if ssh_socket_active(runner):
+            switch_ssh_to_service_activation(runner)
+        if not sshd_test(runner):
+            raise HardeningError("SSH syntax verification failed")
+        runner.run(["systemctl","restart","ssh.service"])
+    for _ in range(10):
+        cfg,live=verified_ssh_ports(runner)
+        if old not in cfg and old not in live and active in cfg and active in live:
+            return True
+        time.sleep(1)
+    raise HardeningError("Old OpenSSH listener retirement could not be verified")
+
+
+def retire_ssh_port(runner, info, active, old):
+    log().section("SSH port retirement — explicit confirmation")
+    old=str(int(old)); active=str(int(active))
+    if old==active:
+        return outcome("skipped / active SSH port protected","SKIPPED"),None
+    configured,live=verified_ssh_ports(runner)
+    if active not in configured or active not in live:
+        raise HardeningError("Alternative configured and listening SSH port not verified")
+    print(f"  Keep TCP/{active}     |     Retire TCP/{old}")
+    print("  Changes: retire recognized OpenSSH listener; deny new inbound connections on old port.")
+    print("  Other listeners are not killed. Existing cloud rules and established sessions are not removed.")
+    if not prompt_yes_no(f"CLOSE TCP/{old} and keep TCP/{active}? This blocks new inbound access to the old port.",default=False):
+        return outcome("skipped / retirement declined","SKIPPED"),None
+    if not fresh_admin_login(active,"Before changing access"):
+        raise HardeningError("Alternative administrative access not independently confirmed")
+    kind=firewall_kind(runner,info)
+    local_closed=repair_old_ssh_listener(runner,old,active)
+    print(f"  [{'VERIFIED' if local_closed else 'REVIEW'}] TCP/{old} local SSH configuration/listener: {'absent' if local_closed else 'unresolved'}")
+    if not local_closed and not prompt_yes_no(f"TCP/{old} still has an unresolved listener. Apply a host firewall block only?",default=False):
+        return outcome("skipped / unresolved listener","SKIPPED"),None
+    checks=[evidence("Old TCP listener",f"TCP/{old} absent from effective SSH config and local listeners" if local_closed else "Unresolved listener retained; no process killed","VERIFIED" if local_closed else "REVIEW")]
+    if kind=="iptables":
+        for binary in ("iptables","ip6tables"):
+            checks.append(raw_input_rule(runner,binary,old,"tcp",None,deny=True))
+    elif kind=="ufw":
+        checks.extend(ufw_family_rule(runner,old,"tcp",None,deny=True))
+    else:
+        checks.append(evidence("Host firewall","Unsupported/custom or absent backend; no automatic firewall change","REVIEW"))
+    for check in checks[1:]:
+        print(f"  [{check['status']}] {check['control']}: {check['detail']}")
+    if not fresh_admin_login(active,"After changing access"):
+        raise HardeningError("New administrative connection failed after retirement")
+    observed=external_port_observation(old,active)
+    checks.append(evidence("Independent TCP test",observed,"OPERATOR" if observed.startswith("old unreachable") else "REVIEW"))
+    checks.append(evidence("Cloud ingress","Remove stale cloud-side TCP rule yourself; this script never changes cloud APIs","MANUAL"))
+    verified=local_closed and all(c["status"]!="REVIEW" for c in checks) and observed.startswith("old unreachable")
+    state="VERIFIED" if verified else "REVIEW"
+    status="old listener and host block verified from tested client" if verified else "retirement checked; review unresolved controls"
+    return outcome(status,state,*checks),{"old_port":old,"new_port":active,"local_closed":local_closed,"host_cleanup":status,"external_observation":observed,"cloud":"manual review"}
+
+
+def firewall_editor(runner, info, active, kind):
+    log().section("Firewall rule editor")
+    print(f"  Backend: {kind.upper()}  |  Protected SSH: TCP/{active}")
+    print("  Adds narrowly scoped inbound rules. Existing rules, provider networking and defaults are retained.")
+    print("  Adding a scoped allow does NOT remove existing broader allows. Cloud ingress is separate.")
+    checks=[]
+    while True:
+        print("\n  [1] Show current rules             [2] Allow custom TCP/UDP port")
+        print("  [3] Allow HTTP/HTTPS (web)         [0] Finish and verify")
+        choice=selection_prompt("Firewall action",("0","1","2","3"),"0")
+        if choice=="0": break
+        if choice=="1":
+            command=["ufw","status","numbered"] if kind=="ufw" else ["iptables","-S","INPUT"]
+            print(runner.run(command).stdout)
+            if kind=="iptables" and runner.exists("ip6tables"):
+                print("  IPv6 INPUT:");print(runner.run(["ip6tables","-S","INPUT"]).stdout)
+            continue
+        if choice=="2":
+            port=prompt_input("Port to allow",validate=lambda v:v.isdigit() and 1<=int(v)<=65535)
+            ports=[str(int(port))]
+            proto=selection_prompt("Protocol (tcp/udp)",("tcp","udp"),"tcp")
+        else:
+            ports=["80","443"];proto="tcp"
+        retired=read_ssh_migration().get("old_port")
+        if proto=="tcp" and any(port in {"22",retired} and port!=active for port in ports):
+            print("  Refusing to reopen a previous/deprecated SSH port in this editor.")
+            continue
+        source=str(ipaddress.ip_network(prompt_input("Source CIDR (e.g. 203.0.113.10/32, 0.0.0.0/0 for public IPv4)",validate=valid_cidr),strict=False))
+        if not prompt_yes_no(f"ALLOW {proto.upper()}/{' & '.join(ports)} from {source} without overriding earlier protective rules?",default=False):
+            continue
+        for port in ports:
+            if kind=="ufw":
+                checks.extend(ufw_family_rule(runner,port,proto,source))
+            else:
+                binary="ip6tables" if ipaddress.ip_network(source).version==6 else "iptables"
+                checks.append(raw_input_rule(runner,binary,port,proto,source))
+            print(f"  [{checks[-1]['status']}] {checks[-1]['detail']}")
+        print_cloud_guidance(info,[(f"{proto}/{port}","requested service") for port in ports])
+    if not fresh_admin_login(active,"Firewall final check"):
+        raise HardeningError("Firewall access not independently verified")
+    checks.append(evidence("SSH access","Independent login confirmed","OPERATOR"))
+    checks.append(evidence("Cloud firewall","Provider ingress and other paths remain manual","MANUAL"))
+    if len(checks)==2:
+        return outcome("existing host rules preserved","PRESERVED",*checks)
+    return outcome("selected host rules installed and inspected","REVIEW" if any(c["status"]=="REVIEW" for c in checks) else "VERIFIED",*checks)
+
+
 def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                    ssh_port: str, notifier: TelegramNotifier) -> ModuleOutcome:
     log().section("Host firewall — preserve existing provider and workload rules")
     kind = firewall_kind(runner, info)
-    if kind == "iptables":
-        log().info_ui("Existing raw iptables policy retained (common on OCI); UFW will not be enabled over it.")
-        log().info_ui("Review native rules, provider services, IPv6, and persistence from the console.")
+    if kind in ("iptables","ufw"):
+        print("  Existing firewall detected. Edit it directly; do not enable a second firewall.")
+        return firewall_editor(runner,info,ssh_port,kind)
     elif kind == "native-or-custom":
         log().warn_ui("Existing custom firewall detected; no automatic replacement.")
         return outcome("existing custom firewall retained", "REVIEW", evidence("Firewall policy", "Custom rules not modified; inspect effective access", "REVIEW"))
@@ -2024,31 +2447,26 @@ def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             if not re.search(r"(?m)^IPV6=", config):
                 config += "\nIPV6=yes\n"
             atomic_write(ipv6, config)
+        requested_web=[]
         for port, purpose in [(80, "HTTP"), (443, "HTTPS")]:
             if prompt_yes_no(f"Allow public {purpose} TCP/{port}?", default=False):
                 runner.run(["ufw", "allow", f"{port}/tcp"])
+                requested_web.append(str(port))
                 print_cloud_guidance(info, [(f"tcp/{port}", purpose)])
         runner.run(["ufw", "--force", "enable"])
         report = runner.run(["ufw", "status", "verbose"]).stdout
         if "Status: active" not in report or not re.search(r"Default:\s+deny \(incoming\),\s+allow \(outgoing\)", report):
             raise HardeningError("New UFW active/default policy verification failed")
+        # Verify the exact selected source/port for each active family.
+        applied_rules=ufw_family_rule(runner,ssh_port,"tcp",source)
+        for port in requested_web:
+            applied_rules.extend(ufw_family_rule(runner,port,"tcp",None))
         if not prompt_yes_no(f"Did a fresh SSH login on TCP/{ssh_port} succeed after enabling UFW?", default=False):
             raise HardeningError("Firewall access not independently verified")
-        return outcome("UFW activated; default policy and fresh login verified", "VERIFIED",
-            evidence("UFW", "Active; incoming deny and outgoing allow observed"),
+        return outcome("UFW activated; default policy and fresh login verified", "REVIEW" if any(c["status"]=="REVIEW" for c in applied_rules) else "VERIFIED",
+            evidence("UFW", "Active; incoming deny and outgoing allow observed"), *applied_rules,
             evidence("SSH access", "Fresh login confirmed by operator", "OPERATOR"),
             evidence("Provider ingress and all individual rules", "Manual review still required", "MANUAL"))
-    if kind == "ufw":
-        if "Status: active" not in runner.run(["ufw", "status"]).stdout:
-            raise HardeningError("Existing UFW was not active")
-        log().ok("UFW active; existing rules preserved")
-    if kind in ("ufw", "iptables"):
-        if not prompt_yes_no(f"Did a fresh SSH login on TCP/{ssh_port} succeed after the firewall checks?", default=False):
-            raise HardeningError("Firewall access not independently verified")
-        return outcome("existing host firewall preserved; fresh SSH login confirmed", "PRESERVED",
-            evidence("Host firewall", f"{'Active UFW' if kind=='ufw' else 'Recognized raw iptables policy'} observed and retained"),
-            evidence("SSH access", "Fresh login confirmed by operator", "OPERATOR"),
-            evidence("Coverage, persistence and cloud rules", "Inspect all relevant IPv4/IPv6 paths", "MANUAL"))
     return outcome("no supported firewall verified", "REVIEW")
 
 
@@ -4210,8 +4628,8 @@ def setup_legacy_review(runner,opts,info,notifier):
 
 MODULES = {
     "ssh": "Validate and harden effective SSH settings; verify independent login",
-    "firewall": "Preserve OCI/other existing host firewall; optionally initialize UFW",
-    "ssh-cleanup": "Optional guarded cleanup of exact obsolete raw SSH firewall allows; never closes active listeners",
+    "firewall": "Inspect and configure supported OCI iptables / UFW; preserve other rules",
+    "ssh-cleanup": "Explicitly retire an old SSH port and verify host firewall, fresh login and external test",
     "personalize": "Optional local sudo user creation and staged retirement of default Ubuntu user",
     "sysctl": "Apply portable kernel settings (no cloud routing changes)",
     "shared-memory": "Optional existing /dev/shm tmpfs protection with live verification",
@@ -4268,8 +4686,8 @@ def selected_modules(opts: RunOptions) -> list[str]:
 # write, restart or enable anything. Each existing module's safety checks remain.
 BEGINNER_MODULES = {
     "ssh": "Protect remote login. Keep your current port unless necessary; confirm a second key-based sudo login before disabling passwords or root access.",
-    "firewall": "Limit unwanted incoming connections. Keep OCI's existing rules; cloud firewall and host firewall are separate, and required ports must work on both.",
-    "ssh-cleanup": "Check whether the previous SSH port still listens. Only exact obsolete iptables allows can be removed with a fresh-login confirmation; cloud rules remain manual.",
+    "firewall": "Inspect existing rules or add TCP/UDP allows for selected sources. Preserve OCI rules; cloud firewall and host firewall are separate.",
+    "ssh-cleanup": "Close a previous SSH port with explicit confirmation, a verified alternative login and timed recovery. Inspect both IP families and separately test outside the VPS.",
     "personalize": "Create a personal local sudo user; reuse a validated selected existing public key (or keep an existing account's keys) and set a strong sudo password. Keep remote password login disabled. Retire ubuntu only in a later standalone run from the verified new account.",
     "sysctl": "Apply conservative Linux kernel protection settings; no provider routing changes.",
     "shared-memory": "Protect an existing /dev/shm tmpfs with nodev, nosuid and noexec. Some programs require execution there. Verify live flags and existing fstab only.",
@@ -4314,7 +4732,7 @@ def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
     print("  9. Check saved state with: sudo python3 v4.2-harden.py --status")
     print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
     print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, then retire ubuntu in a later standalone run. Never retire your current account.")
-    print("  12. The previous SSH port must stop listening before a migration commits. The guided review offers narrow firewall cleanup and asks for an independent old/new TCP observation; cloud firewall edits remain manual.")
+    print("  12. The previous SSH port must stop listening before a migration commits. Menu 9 offers guarded port retirement and firewall editing; verify a fresh login and both ports from another computer. Cloud edits remain manual.")
     print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
     if info is not None:
         print_cloud_guidance(info)
@@ -4353,7 +4771,8 @@ def guided_modules(opts: RunOptions, info: SystemInfo, *, recommended: bool = Tr
                 selected.append("fail2ban" if engine == "1" else "crowdsec")
             continue
         label = "GUIDANCE ONLY" if name in GUIDANCE_ONLY else "EXPERIMENTAL — LAB ONLY" if name in EXPERIMENTAL else "RECOMMENDED BASELINE" if name in baseline else "OPTIONAL"
-        print(f"\n  {name.upper()} [{label}]")
+        print(c("  " + "─"*55,Colour.DIM))
+        print(c(f"  {name.upper()}", Colour.BOLD) + f"  [{label}]")
         print("    " + BEGINNER_MODULES[name])
         if name in SKIP_FLAGS and getattr(opts, "skip_" + name):
             print("    Skipped by your CLI option.")
@@ -4378,22 +4797,47 @@ def interactive_plan(opts: RunOptions) -> bool:
         info = select_provider(gather_system_info(ReadOnlyRunner()), opts)
     finally:
         _DRY_RUN = previous
-    print(f"\nVPS HARDENING {SCRIPT_VERSION} — Guided setup")
-    print(f"  System: {info.os_pretty_name} | {info.arch}")
-    print_cloud_guidance(info)
+    print(c("\n╔══════════════════════════════════════════════════════════════╗",Colour.CYAN))
+    print(c("║" + f"VPS HARDENING {SCRIPT_VERSION}  |  SECURITY OPERATIONS".center(62) + "║",Colour.CYAN))
+    print(c("╚══════════════════════════════════════════════════════════════╝",Colour.CYAN))
+    print(f"  Provider  : {provider_guide(info)[0]}")
+    print(f"  System    : {info.os_pretty_name} | {info.arch}")
+    print("  Safety    : plan first • confirm changes • verify results")
     if opts.guided:
         return bool(guided_modules(opts, info))
     while True:
-        print("\n  1. Full interactive hardening — review every module (recommended for learning)")
-        print("  2. Minimal — small core baseline")
-        print("  3. Balanced — recommended baseline for most small VPSs")
-        print("  4. Maximum — balanced plus auditd, Lynis and AIDE")
-        print("  5. Docker — workload-aware baseline")
-        print("  6. Custom — select desired modules; all off initially")
-        print("  7. Read-only security audit")
-        print("  8. Beginner guide (no changes)")
-        print("  0. Exit without applying anything")
-        choice = selection_prompt("Select mode", tuple(str(n) for n in range(9)), "0")
+        print(c("\n  ── HARDENING PROFILES ─────────────────────────────────────",Colour.CYAN))
+        print("  [1] Guided full setup    Review each security control")
+        print("  [2] Minimal              Essential protections")
+        print("  [3] Balanced             Recommended baseline")
+        print("  [4] Maximum              Additional scanning and auditing")
+        print("  [5] Docker               Container-aware baseline")
+        print("  [6] Custom               Choose only desired modules")
+        print(c("\n  ── MAINTENANCE ────────────────────────────────────────────",Colour.CYAN))
+        print("  [9] SSH / Firewall       Close old port or edit firewall rules")
+        print("  [10] Telegram            Configure or retry notifications")
+        print(c("\n  ── INSPECTION (NO CHANGES) ────────────────────────────────",Colour.CYAN))
+        print("  [7] Security audit       Inspect current configuration")
+        print("  [8] Beginner guide       Safety and provider instructions")
+        print("  [11] Last run report     Inspect saved verification evidence")
+        print("  [0] Exit                 No changes")
+        choice = selection_prompt("Select mode", tuple(str(n) for n in range(12)), "0")
+        if choice == "9":
+            print("\n  [1] Close previous SSH port (e.g. 22)")
+            print("  [2] Configure host firewall")
+            print("  [3] Both")
+            print("  [0] Back")
+            action=selection_prompt("Network maintenance",("0","1","2","3"),"0")
+            if action=="0": continue
+            opts.modules={"1":"ssh-cleanup","2":"firewall","3":"firewall,ssh-cleanup"}[action]
+            opts.profile="custom"
+            return True
+        if choice == "10":
+            opts.modules="telegram";opts.profile="custom"
+            return True
+        if choice == "11":
+            opts.status=True
+            return True
         if choice == "0":
             return False
         if choice == "8":
@@ -4465,6 +4909,8 @@ def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
                 old_rules=runner.run([binary,"-S","INPUT"],check=False)
                 if not old_rules.ok:
                     add(f"Legacy TCP/22 {family} allow","UNKNOWN","Rule inspection unavailable")
+                elif first_old_port_drop(old_rules.stdout,"22"):
+                    add(f"Legacy TCP/22 {family} block","PASS","First INPUT rule drops new TCP/22 connections; upstream and other paths remain separate")
                 elif any(simple_tcp_allow(line,"22") for line in old_rules.stdout.splitlines()):
                     add(f"Legacy TCP/22 {family} allow","REVIEW","Exact INPUT allow remains; not proof of external reachability. Review ssh-cleanup.")
     migration=read_ssh_migration()
@@ -4476,7 +4922,9 @@ def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
             for binary in ("iptables","ip6tables"):
                 if runner.exists(binary):
                     rules=runner.run([binary,"-S","INPUT"],check=False)
-                    if not rules.ok or any(simple_tcp_allow(line,old) for line in rules.stdout.splitlines()): add(f"Legacy TCP/{old} {binary} allow","REVIEW","Exact rule present or inspection unavailable; review broader rules too.")
+                    if rules.ok and first_old_port_drop(rules.stdout,old):
+                        add(f"Legacy TCP/{old} {binary} block","PASS","First INPUT rule drops new connections; external and boot persistence separate")
+                    elif not rules.ok or any(simple_tcp_allow(line,old) for line in rules.stdout.splitlines()): add(f"Legacy TCP/{old} {binary} allow","REVIEW","Exact rule present or inspection unavailable; review broader rules too.")
     kind = firewall_kind(runner, info)
     # Raw rules do not prove the desired effective policy or upstream access.
     add("Host firewall", "REVIEW",
@@ -4717,6 +5165,13 @@ class NetworkGuard:
                 if not snapshot.ok:
                     # An unused address family can return empty output; fail closed.
                     raise HardeningError(f"Could not snapshot {binary} runtime rules")
+                if "*filter\n" not in snapshot.stdout:
+                    # An empty save can omit a previously unused filter table.
+                    # Initialize/inspect that table before any rule mutation so
+                    # the recovery helper has its original policy and chains.
+                    filt=self.runner.run([binary+"-save","-t","filter"],check=False)
+                    if filt.ok and "*filter\n" in filt.stdout:
+                        snapshot.stdout=snapshot.stdout.rstrip()+"\n"+filt.stdout
                 if snapshot.stdout.strip():
                     (self.path / (binary + ".save")).write_text(snapshot.stdout)
         if not self.runner.exists("systemd-run"):
@@ -4811,18 +5266,13 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             elif name == "firewall":
                 module_result=configure_ufw(runner, opts, info, ssh_port, notifier)
             else:
-                old = getattr(opts,"_ssh_previous_port",None) or prompt_input("Previous SSH port to review",default=read_ssh_migration().get("old_port","22"),validate=lambda x:x.isdigit() and 1<=int(x)<=65535)
-                cleanup_status = cleanup_old_ssh(runner,info,ssh_port,old)
-                status = cleanup_status
-                removed=status.startswith("specific stale rules removed")
-                module_result=outcome(status,"VERIFIED" if removed else "SKIPPED" if status.startswith("skipped") else "REVIEW",
-                                      evidence("Old firewall rules",status,"VERIFIED" if removed else "REVIEW"))
-                if old != ssh_port and not port_listening(runner,old):
-                    # Standalone cleanup must verify both endpoints, even when no eligible allow rule exists.
-                    try: require_local_port_closure(runner,old,ssh_port)
-                    except HardeningError: pass
-                    else:
-                        migration={"old_port":old,"new_port":ssh_port,"local_closed":True,"host_cleanup":status,"external_observation":external_port_observation(old,ssh_port),"cloud":"manual review"}
+                old = getattr(opts,"_ssh_previous_port",None) or prompt_input("Previous SSH port to close",default=read_ssh_migration().get("old_port","22"),validate=lambda x:x.isdigit() and 1<=int(x)<=65535)
+                if not getattr(opts,"_ssh_previous_port",None):
+                    cfg,live=verified_ssh_ports(runner)
+                    alternative=sorted((cfg & live)-{str(int(old))},key=int)
+                    if alternative and (ssh_port==str(int(old)) or len(alternative)>1):
+                        ssh_port=selection_prompt("Verified configured/listening SSH port to KEEP",tuple(alternative),alternative[0])
+                module_result,migration = retire_ssh_port(runner,info,ssh_port,old)
             guard.ensure_active()
             item=checked_result(name,module_result,time.monotonic()-started)
             results.append(item)
@@ -4832,14 +5282,23 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         previous = getattr(opts,"_ssh_previous_port",None)
         if previous is not None:
             if migration is None:
-                # Review is automatically presented after successful migration; deletion remains opt-in.
-                cleanup_status=cleanup_old_ssh(runner,info,ssh_port,previous)
-                migration={"old_port":previous,"new_port":ssh_port,"local_closed":True,"host_cleanup":cleanup_status,"external_observation":external_port_observation(previous,ssh_port),"cloud":"manual review"}
+                # Offer closure even if the SSH port was just migrated.
+                if "ssh-cleanup" not in chosen:
+                    extra,migration=retire_ssh_port(runner,info,ssh_port,previous)
+                    results.append(checked_result("ssh-cleanup",extra,0))
+                if migration is None:
+                    migration={"old_port":previous,"new_port":ssh_port,"local_closed":True,"host_cleanup":"not requested","external_observation":"not tested","cloud":"manual review"}
             require_local_port_closure(runner,previous,ssh_port)
         if migration is not None:
-            require_local_port_closure(runner,migration["old_port"],migration["new_port"])
+            cfg,live=verified_ssh_ports(runner)
+            if migration["new_port"] not in cfg or migration["new_port"] not in live:
+                raise HardeningError("Active SSH endpoint missing before checkpoint commit")
+            if migration["local_closed"]:
+                require_local_port_closure(runner,migration["old_port"],migration["new_port"])
+                print(f"  VERIFIED LOCALLY: TCP/{migration['old_port']} not configured or listening; TCP/{migration['new_port']} configured and listening.")
+            else:
+                print(f"  REVIEW: TCP/{migration['old_port']} listener unresolved; no claim of local closure.")
             opts._ssh_migration=migration
-            print(f"  VERIFIED LOCALLY: TCP/{migration['old_port']} not configured or listening; TCP/{migration['new_port']} configured and listening.")
             print("  External observation: "+migration["external_observation"]+"; provider firewall remains manual.")
         guard.confirm()
     except BaseException:
@@ -4862,11 +5321,11 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             if item["module"] in ("ssh","ssh-cleanup"):
                 item["migration"]=dict(opts._ssh_migration)
                 item["verification"].append(evidence("Final local port transition",
-                    f"TCP/{opts._ssh_migration['old_port']} absent; TCP/{opts._ssh_migration['new_port']} configured/listening"))
+                    (f"TCP/{opts._ssh_migration['old_port']} absent; TCP/{opts._ssh_migration['new_port']} configured/listening" if opts._ssh_migration["local_closed"] else "Old listener unresolved"),"VERIFIED" if opts._ssh_migration["local_closed"] else "REVIEW"))
                 observation=opts._ssh_migration["external_observation"]
                 item["verification"].append(evidence("External observation",observation,
                     "OPERATOR" if observation.startswith("old unreachable") else "REVIEW"))
-                if not observation.startswith("old unreachable") or opts._ssh_migration.get("history")=="not saved / review":
+                if not opts._ssh_migration["local_closed"] or not observation.startswith("old unreachable") or opts._ssh_migration.get("history")=="not saved / review":
                     item["state"]="REVIEW"
                 item["verification"].append(evidence("Provider ingress","Cloud-side rules not modified","MANUAL"))
     for item in results: show_module_result(item)
@@ -4920,6 +5379,9 @@ def save_run_state(report: dict) -> None:
 def main(argv: Sequence[str]) -> int:
     global GLOBAL_LOG, BACKUP, _DRY_RUN, _ASSUME_YES
     opts = parse_args(argv)
+    if fcntl is None or pwd is None or termios is None:
+        print("Hardening and inspection require Linux. Use --version or --help on Windows.",file=sys.stderr)
+        return EXIT_PREREQ
     _DRY_RUN = _ASSUME_YES = False
     if opts.beginner_guide:
         print_beginner_guide()
