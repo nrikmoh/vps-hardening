@@ -38,3 +38,8 @@ OCI Ubuntu 24.04.5: authenticator CLI accepted saving the enrollment; the exact-
 ## Reported v4.2.8 TOTP credential failure
 
 OCI Ubuntu 24.04.5: correct personal administrator key reached partial publickey authentication and the correct authenticator code was accepted twice. The server then terminated each login with fatal PAM credential establishment permission denial. No successful MFA shell or sudo was observed. Fail2ban showed no bans; NTP was synchronized. SSH service later reloaded, but successful post-rollback access is not established by reload alone. v4.2.9 corrects the credential dispatch and preflights it before activation. Actual positive shell, negative key-only, recovery and reboot tests remain required.
+
+
+## Reported v4.2.9 OCI acceptance (sanitized)
+
+On a fresh OCI Ubuntu 24.04.5 VPS, the supplied run report shows 22/22 selections processed. Operator-confirmed SSH key + TOTP shell/sudo succeeded after native PAM credential preflight; key-only access for personal admin refused and fallback key-only recovery login retained. Telegram API getMe/sendMessage and private receipt were confirmed, and the optional read-only bot responded to /help. Auditd, Fail2ban, updates and AppArmor observed, while rootkit configuration check and secrets setup failed, AIDE baseline initialization declined, other controls require review. No end-to-end all-module success claimed. The original Ubuntu account was still active. No credentials, raw enrollment transcript or private endpoints are retained here. The next candidate adds one-stage retirement and consent-bound daily monitoring; verify actual service delivery, reboot and account removal on a recoverable lab.

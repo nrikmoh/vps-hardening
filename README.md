@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.9
+# VPS Hardening v4.3.0
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.9 targeted stabilization candidate. The v4.2.8 OCI trial accepted the correct SSH key and TOTP but failed during PAM credential establishment. The PAM condition now handles PAM_IGNORE without skipping the OTP check, with a private native credential preflight before activation. 215 local tests passed, one real Google Authenticator module test skipped locally and required in CI. Native dispatch uses a test-only audit fixture where kernel audit is unavailable. Live SSH, exclusive-access, reboot and deletion acceptance remain pending.
+> **Release status:** v4.3.0 monitoring and guided access candidate. The user-reported OCI v4.2.9 trial confirmed fresh SSH key + TOTP login, retained recovery access, and successful Telegram test delivery. Default-account retirement, new authenticator rotation and daily timer/service behavior require live acceptance. 249 tests ran locally (247 passed, 2 environment-dependent skips required in CI). Rootkit/secrets failures reported in the latest OCI trial remain open; no compliance or full multi-cloud qualification is claimed.
 
 ## Quick start — beginners
 
@@ -21,13 +21,61 @@ The plain apply command now launches a provider-aware menu rather than silently 
 sudo python3 v4.2-harden.py
 ```
 
-Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for the last run report, **12** for scoped TOTP only or **0** to cancel without applying.
+Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for audit, **8** for help, **9** for networking, **10** for Telegram, **11** for full saved evidence, **12** for TOTP, **13** for guided Ubuntu retirement, **14** for daily monitoring, **15** for a health preview, **16** for private TOTP rotation with recovery access, **17** for local accounts, or **0** to cancel.
 
 The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
 
+## v4.3.0: Finish access security and enable monitoring
+
+The download/entrypoint stays named `v4.2-harden.py` for compatibility; `--version` prints 4.3.0. No full hardening reinstall is needed for existing v4.2.9 hosts.
+
+### Account retirement (Ubuntu only)
+
+After verified key + TOTP, a dashboard task reminds you that the default user may retain key-only SSH until you finish retirement. For an already enrolled server the task also appears at startup. Only the existing **local Ubuntu account** is handled; other distro/provider default usernames are never guessed or removed.
+
+1. Keep the old recovery login until MFA is verified and enrollment/recovery codes are private. If a seed, enrollment QR, or emergency recovery codes were exposed, replace them while a tested fallback account is available:
+
+   ```bash
+   sudo python3 v4.2-harden.py --rotate-totp
+   ```
+
+   This requires a verified managed MFA policy, a distinct working key-only sudo recovery account and existing protected enrollment. The explicit rotation uses the authenticator CLI, verifies a different owner-only seed and fresh MFA/recovery login. No SSH policy changes or backup of the exposed seed. Do not share the QR, token, seed or scratch codes. If rotation fails, retain recovery access and retry privately. Sole-admin rotation is deliberately refused by this workflow.
+2. Log in directly as the personal MFA administrator, test the provider serial console using that account's local password and sudo, verify a snapshot, download the matching release into that user's own accessible directory and run:
+
+   ```bash
+   sudo python3 v4.2-harden.py --retire-default-account
+   ```
+
+3. The wizard advances only one step per successful run: restrict new SSH logins to the personal MFA account using the existing timed auth rollback; close remaining Ubuntu sessions and expire the account; manually reboot and verify services/console/MFA; rerun to remove the expired account with typed confirmation. Home/files are retained. Do not remove accounts with running processes or provider/workload dependencies. Existing sessions are not forcibly disconnected. The wizard never reboots automatically.
+
+### Daily health report
+
+Use the existing verified private Telegram bot. If needed, set up or verify it first with `--modules telegram`. Configure the report separately, choose a time (default **08:00 VPS local timezone**), confirm actual arrival in the intended private chat, then enable the timer:
+
+```bash
+sudo python3 v4.2-harden.py --modules health
+sudo systemctl start vps-hardening-health.service
+sudo systemctl list-timers vps-hardening-health.timer --all
+sudo journalctl -u vps-hardening-health.service -n 20 --no-pager
+```
+
+Read-only preview (no Telegram, installs, package-index refresh, scanning or configuration changes):
+```bash
+sudo python3 v4.2-harden.py --health-report
+sudo python3 v4.2-harden.py --health-report --report-format json
+```
+
+The health report covers load, uptime, RAM/swap, local disk/inodes, failed systemd units, clock and reboot markers; observed SSH/MFA and default-account policy, host firewall, kernel hardening, intrusion prevention, unattended updates, AppArmor, auditd and optional mount/VPN/container checks; bounded recent SSH/system journal event counts, jail counters, listening socket counts, cached package upgrades, dpkg consistency, managed scanner scheduling/recent events and historical module failures. Unavailable or manual observations remain UNKNOWN/REVIEW. Snapshot checks are not continuous monitoring, compliance certification, live-login or external port tests, full scanner execution, or cloud firewall/IAM inspection.
+
+Only a concise report (hostname/provider, usage and aggregate findings; no raw journal entries, login names, IP addresses, keys, seeds, tokens or chat IDs in messages) is sent using the existing root-owned Telegram configuration. The Bot API must confirm the intended private chat before sending; changing token or chat pauses delivery until the new destination is confirmed through setup. Telegram bot chats are not end-to-end encrypted. A root-owned agent copy in /usr/local/lib/vps-hardening runs through a restricted fixed-command inspection service, with no inbound port. The timer is persistent across reboot and can catch up missed schedules. Lock contention retries are bounded; failed or uncertain Telegram sends are not automatically repeated. Inspect the journal and start the service again after correcting connectivity. Change time by rerunning health setup; after upgrading the main script rerun health setup to update the installed agent. Pause reports with `sudo systemctl disable --now vps-hardening-health.timer`. Initial report delivery and timer activation are checked before commit; the installed service remains a REVIEW until the operator runs/verifies it.
+
+### Compact terminal UI
+
+`sudo python3 v4.2-harden.py` now groups HARDEN / SECURE ACCESS / MONITOR / INSPECT with direct shortcuts and a pending retirement task. The default apply screen shows progress and brief module outcomes. Use `--verbose` on an apply run or `--status` for per-check evidence. Safety prompts, cloud firewall guidance and independent login confirmations are retained.
+
 ## Verification-first behavior (v4.2.4)
 
-See [COMPARISON.md](COMPARISON.md) for the source-level comparison with the working Bash 2.0/3.1 enhanced editions, including non-ported risky functionality. The old Python dispatcher discarded some module results; this candidate propagates them and requires an explicit outcome. A VERIFIED module needs at least one positive check and cannot contain an unresolved REVIEW/UNKNOWN/FAILED check. The scoped checks appear immediately and are saved in the run evidence.
+See [COMPARISON.md](COMPARISON.md) for the source-level comparison with the working Bash 2.0/3.1 enhanced editions, including non-ported risky functionality. The old Python dispatcher discarded some module results; this candidate propagates them and requires an explicit outcome. A VERIFIED module needs at least one positive check and cannot contain an unresolved REVIEW/UNKNOWN/FAILED check. The compact default shows each module result and critical failed/unknown details; full individual checks appear with --verbose and remain in saved JSON/status evidence.
 
 | Apply status | Meaning |
 |---|---|
@@ -288,7 +336,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.9 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.3.0 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

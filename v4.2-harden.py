@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2.7
+VPS Hardening Script v4.3.0
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -32,6 +32,7 @@ except ImportError:
     fcntl = pwd = None
 import uuid
 import getpass
+import hashlib
 import select
 try:
     import termios
@@ -64,7 +65,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.9"
+SCRIPT_VERSION = "4.3.0"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -190,8 +191,8 @@ def checked_result(name: str, result: ModuleOutcome, seconds: float) -> dict:
             "verification":result.checks,"seconds":round(seconds,2)}
 
 
-def show_module_result(result: dict) -> None:
-    for check in result.get("verification", []):
+def show_module_result(result: dict, detailed: bool = True) -> None:
+    for check in (result.get("verification", []) if detailed else [x for x in result.get("verification",[]) if x.get("status") in ("FAILED","UNKNOWN")]):
         print(f"    [{check['status']}] {check['control']}: {check['detail']}")
     state=result.get("state","REVIEW")
     colour=Colour.GREEN if state in ("VERIFIED","PRESERVED") else Colour.RED if state=="FAILED" else Colour.YELLOW if state=="REVIEW" else Colour.CYAN
@@ -224,6 +225,10 @@ class RunOptions:
     beginner_guide: bool = False
     interactive_menu: bool = False
     guided: bool = False
+    retirement_wizard: bool = False
+    rotate_totp: bool = False
+    health_report: bool = False
+    health_send: bool = False
 
 
 def parse_args(argv: Sequence[str]) -> RunOptions:
@@ -235,6 +240,10 @@ def parse_args(argv: Sequence[str]) -> RunOptions:
     mode.add_argument("--audit-only", action="store_true", help="Read-only host posture checks")
     mode.add_argument("--status", action="store_true", help="Read previous run state (no changes)")
     mode.add_argument("--list-modules", action="store_true")
+    mode.add_argument("--health-report", action="store_true", help="Read-only health and security snapshot (sudo; no Telegram transmission)")
+    mode.add_argument("--health-send", action="store_true", help="Send a health snapshot to the configured private Telegram chat (sudo)")
+    mode.add_argument("--rotate-totp", action="store_true", help="Replace exposed TOTP enrollment while an unaffected recovery administrator is available")
+    mode.add_argument("--retire-default-account", dest="retirement_wizard", action="store_true", help="Guide the safe staged Ubuntu account retirement")
     mode.add_argument("--beginner-guide", action="store_true", help="Print beginner instructions without changing the host")
     parser.add_argument("--provider", choices=["auto"] + [p.value for p in Provider], default="auto",
                         help="Override provider detection (guidance only)")
@@ -250,7 +259,19 @@ def parse_args(argv: Sequence[str]) -> RunOptions:
     parser.add_argument("--assume-yes", action="store_true", help="Deprecated; refused for apply")
     parser.add_argument("--version", action="version", version=f"{SCRIPT_NAME} v{SCRIPT_VERSION}")
     ns = parser.parse_args(argv)
-    read_only = ns.dry_run or ns.audit_only or ns.status or ns.list_modules or ns.beginner_guide
+    read_only = ns.dry_run or ns.audit_only or ns.status or ns.list_modules or ns.beginner_guide or ns.health_report or ns.health_send
+    if ns.rotate_totp:
+        if ns.modules is not None or ns.profile is not None:
+            parser.error("--rotate-totp must run alone")
+        ns.modules="totp"
+    if ns.retirement_wizard:
+        if ns.modules is not None or ns.profile is not None:
+            parser.error("--retire-default-account must run alone")
+        ns.modules="personalize"
+    if ns.health_send and ns.skip_telegram:
+        parser.error("--health-send conflicts with --skip-telegram")
+    if (ns.health_report or ns.health_send) and (ns.modules is not None or ns.profile is not None):
+        parser.error("Health report modes must run alone")
     ns.interactive_menu = not read_only and ns.profile is None and ns.modules is None
     ns.guided = ns.profile == "guided"
     if ns.guided and (read_only or ns.modules is not None):
@@ -259,7 +280,7 @@ def parse_args(argv: Sequence[str]) -> RunOptions:
         ns.profile = "balanced"
     if ns.assume_yes and not read_only:
         parser.error("--assume-yes is no longer accepted for apply; safety confirmations are mandatory.")
-    if ns.report_format == "json" and (not read_only or ns.beginner_guide):
+    if ns.report_format == "json" and (not read_only or ns.beginner_guide or ns.health_send):
         parser.error("--report-format json is supported in read-only modes; apply saves JSON state.")
     return RunOptions(**vars(ns))
 # ---------------------------------------------------------------------------
@@ -330,17 +351,15 @@ class Logger:
 
     # ---- terminal output ----
     def section(self, title: str) -> None:
-        bar = "━" * 68
         print()
-        print(c(bar, Colour.BLUE))
-        print(c(f"  {title}", Colour.BOLD))
-        print(c(bar, Colour.BLUE))
+        heading=title if self.verbose else re.sub(r"^Module [0-9]+ [—-] ","",title)
+        print(c("  ── "+heading, Colour.CYAN))
         self._logger.info("=== %s ===", title)
 
     def subsection(self, title: str) -> None:
         print()
         print(c(f"  ▸ {title}", Colour.CYAN))
-        print(c("  " + "─" * 60, Colour.DIM))
+        if self.verbose: print(c("  " + "─" * 52, Colour.DIM))
         self._logger.info("--- %s ---", title)
 
     def step(self, msg: str) -> None:
@@ -367,13 +386,17 @@ class Logger:
         print(msg)
 
     def banner(self) -> None:
-        print()
-        print(c("╔══════════════════════════════════════════════════════════════════╗", Colour.CYAN))
-        print(c("║" + f"VPS HARDENING SCRIPT  v{SCRIPT_VERSION}".center(66) + "║", Colour.CYAN))
-        print(c("║        Provider-aware · Distro-aware · Rollback-safe             ║", Colour.CYAN))
-        print(c("╚══════════════════════════════════════════════════════════════════╝", Colour.CYAN))
-        print()
+        security_banner()
 
+
+def security_banner():
+    width=54
+    title=f"  VPS / GUARD  |  v{SCRIPT_VERSION}"
+    print()
+    print(c("  ╭"+"─"*width+"╮",Colour.CYAN))
+    print(c("  │"+title.ljust(width)+"│",Colour.BOLD))
+    print(c("  │"+"  HARDEN  /  MONITOR  /  VERIFY".ljust(width)+"│",Colour.CYAN))
+    print(c("  ╰"+"─"*width+"╯",Colour.CYAN))
 
 GLOBAL_LOG: Optional[Logger] = None
 
@@ -970,7 +993,11 @@ def preflight(runner: CommandRunner, opts: RunOptions) -> SystemInfo:
     require_root()
 
     info = select_provider(gather_system_info(runner), opts)
-    print_system_info(info)
+    if opts.verbose:
+        print_system_info(info)
+    else:
+        print(f"  {info.os_pretty_name} · {info.arch} · {provider_guide(info)[0]}")
+        print(f"  Kernel: {info.kernel} | Host: {info.hostname}")
 
     if not supported_os(info):
         log().warn_ui(
@@ -998,14 +1025,22 @@ def preflight(runner: CommandRunner, opts: RunOptions) -> SystemInfo:
             "must be updated separately for every port you open in UFW."
         )
 
-    if not check_disk_space("/", 1024) or not check_memory(256):
+    monitoring_only=selected_modules(opts)==["health"]
+    if not monitoring_only and (not check_disk_space("/", 1024) or not check_memory(256)):
         raise HardeningError("Insufficient resources for safe package installation.")
     # Package managers report repository availability; no arbitrary internet probe.
-    console_reminder(info)
+    if monitoring_only:
+        print("  Monitoring only: no SSH, firewall or package changes.")
+    elif opts.verbose or {"ssh","firewall","ssh-cleanup"} & set(selected_modules(opts)):
+        console_reminder(info)
+    else:
+        print("  Recovery: "+provider_guide(info)[1])
+        if not prompt_yes_no("Verified provider console and recoverable snapshot?",default=False):
+            raise HardeningError("A verified recovery path is required before apply.")
 
     # Warn early about host-level default-deny firewalls so port changes
     # don't silently strand the user later (common on Oracle images).
-    if (not info.has_ufw and runner.exists("iptables")
+    if (not monitoring_only and not info.has_ufw and runner.exists("iptables")
             and _iptables_input_has_terminal_deny(runner)):
         log().warn_ui("Host iptables default-deny firewall detected "
                       "(typical of Oracle Cloud images).")
@@ -3022,8 +3057,11 @@ def personalize_vps(runner: CommandRunner, opts: RunOptions, info: SystemInfo, p
     print("  2. Expire ubuntu after verified exclusive MFA access (reversible; separate run)")
     print("  3. Remove expired ubuntu after reboot checks (retains home/files)")
     print("  4. Finalize personal administrator: permit ONLY this MFA account via SSH")
-    print("  0. Skip account changes")
-    choice=selection_prompt("Personalization choice",("0","1","2","3","4"),"0")
+    print("  5. Guided retirement — resume next safe step")
+    print("  0. Back / skip")
+    if opts.retirement_wizard: return retirement_wizard(runner,opts,info,port)
+    choice=selection_prompt("Personalization choice",("0","1","2","3","4","5"),"0")
+    if choice=="5": return retirement_wizard(runner,opts,info,port)
     if choice=="1": return create_personal_admin(runner,port)
     if choice=="4": return finalize_single_admin(runner,opts,info,port)
     if choice in ("2","3"): return retire_ubuntu(runner,opts,info,port,delete=choice=="3")
@@ -4979,6 +5017,7 @@ MODULES = {
     "secrets": "Optional SOPS/age; trusted packages only",
     "docker": "Preserve daemon config, audit bindings and optional log rotation",
     "openscap": "Optional compliance scan (not certification)",
+    "health": "Daily read-only VPS health and security summary to a verified private Telegram chat",
     "aide": "Optional integrity baseline, initialized after all other modules",
 }
 PROFILES = {
@@ -4999,6 +5038,7 @@ def selected_modules(opts: RunOptions) -> list[str]:
     if invalid:
         raise HardeningError("Unknown module(s): " + ", ".join(sorted(invalid)))
     chosen -= {name for name in SKIP_FLAGS if getattr(opts, "skip_" + name)}
+    if opts.skip_telegram: chosen.discard("health")
     if {"crowdsec", "fail2ban"} <= chosen:
         raise HardeningError("Select Fail2ban OR CrowdSec, not both")
     # Order is fixed; AIDE baseline last; network applied as a single checkpoint.
@@ -5037,6 +5077,7 @@ BEGINNER_MODULES = {
     "secrets": "Optional SOPS/age tools for protecting configuration secrets. Review trusted package availability and key backups.",
     "docker": "Review running containers and optional log rotation. Only useful with Docker installed; restarting Docker can interrupt workloads.",
     "openscap": "Optional compliance-oriented scan. Can take time and memory; a scan does not certify compliance.",
+    "health": "Send a brief daily resource and security report to your existing private Telegram bot, at a time you choose. No scans or configuration changes during reports.",
     "aide": "Create or preserve a file integrity baseline after other modules. Initialize only on a known-clean host; can take significant time and storage.",
 }
 GUIDANCE_ONLY = {"livepatch", "fwknop", "remote-syslog", "geoip", "legacy-review"}
@@ -5056,6 +5097,8 @@ def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
     print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
     print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, complete TOTP, then finalize sole-admin SSH access (4), expire ubuntu (2), and after verified reboot remove it (3). Never retire your current account.")
     print("  12. The previous SSH port must stop listening before a migration commits. Menu 9 offers guarded port retirement and firewall editing; verify a fresh login and both ports from another computer. Cloud edits remain manual.")
+    print("  13. After MFA, run --retire-default-account from the personal admin; each run advances one safe step.")
+    print("  14. Set up a private Telegram bot, then --modules health; use --health-report for a read-only preview.")
     print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
     if info is not None:
         print_cloud_guidance(info)
@@ -5094,10 +5137,9 @@ def guided_modules(opts: RunOptions, info: SystemInfo, *, recommended: bool = Tr
                 selected.append("fail2ban" if engine == "1" else "crowdsec")
             continue
         label = "GUIDANCE ONLY" if name in GUIDANCE_ONLY else "EXPERIMENTAL — LAB ONLY" if name in EXPERIMENTAL else "RECOMMENDED BASELINE" if name in baseline else "OPTIONAL"
-        print(c("  " + "─"*55,Colour.DIM))
-        print(c(f"  {name.upper()}", Colour.BOLD) + f"  [{label}]")
-        print("    " + BEGINNER_MODULES[name])
-        if name in SKIP_FLAGS and getattr(opts, "skip_" + name):
+        print(c(f"\n  {name.upper()}", Colour.BOLD) + f"  [{label}]")
+        print("    " + (BEGINNER_MODULES[name] if opts.verbose else MODULES[name]))
+        if (name in SKIP_FLAGS and getattr(opts, "skip_" + name)) or (name=="health" and opts.skip_telegram):
             print("    Skipped by your CLI option.")
             continue
         if name == "docker" and not info.has_docker:
@@ -5120,32 +5162,45 @@ def interactive_plan(opts: RunOptions) -> bool:
         info = select_provider(gather_system_info(ReadOnlyRunner()), opts)
     finally:
         _DRY_RUN = previous
-    print(c("\n╔══════════════════════════════════════════════════════════════╗",Colour.CYAN))
-    print(c("║" + f"VPS HARDENING {SCRIPT_VERSION}  |  SECURITY OPERATIONS".center(62) + "║",Colour.CYAN))
-    print(c("╚══════════════════════════════════════════════════════════════╝",Colour.CYAN))
-    print(f"  Provider  : {provider_guide(info)[0]}")
-    print(f"  System    : {info.os_pretty_name} | {info.arch}")
-    print("  Safety    : plan first • confirm changes • verify results")
+    security_banner()
+    print(f"  {provider_guide(info)[0]}  ·  {info.os_pretty_name}  ·  {info.arch}")
+    mfa="managed policy" if managed_mfa_user() else "not verified"
+    daily="not configured"
+    if HEALTH_TIMER.is_file():
+        read=ReadOnlyRunner()
+        daily="scheduled" if read.capture(["systemctl","is-active",HEALTH_TIMER_NAME])=="active" and read.capture(["systemctl","is-enabled",HEALTH_TIMER_NAME])=="enabled" else "review timer"
+    print("  SSH MFA: "+mfa+"   |   Daily health: "+daily)
+    retirement_menu_task(info)
     if opts.guided:
         return bool(guided_modules(opts, info))
     while True:
-        print(c("\n  ── HARDENING PROFILES ─────────────────────────────────────",Colour.CYAN))
-        print("  [1] Guided full setup    Review each security control")
-        print("  [2] Minimal              Essential protections")
-        print("  [3] Balanced             Recommended baseline")
-        print("  [4] Maximum              Additional scanning and auditing")
-        print("  [5] Docker               Container-aware baseline")
-        print("  [6] Custom               Choose only desired modules")
-        print(c("\n  ── MAINTENANCE ────────────────────────────────────────────",Colour.CYAN))
-        print("  [9] SSH / Firewall       Close old port or edit firewall rules")
-        print("  [10] Telegram            Configure or retry notifications")
-        print("  [12] TOTP                Enroll and activate per-user SSH MFA")
-        print(c("\n  ── INSPECTION (NO CHANGES) ────────────────────────────────",Colour.CYAN))
-        print("  [7] Security audit       Inspect current configuration")
-        print("  [8] Beginner guide       Safety and provider instructions")
-        print("  [11] Last run report     Inspect saved verification evidence")
-        print("  [0] Exit                 No changes")
-        choice = selection_prompt("Select mode", tuple(str(n) for n in range(13)), "0")
+        print(c("\n  HARDEN",Colour.CYAN))
+        print("  [1] Guided setup      [2] Minimal         [3] Balanced")
+        print("  [4] Maximum           [5] Docker          [6] Custom")
+        print(c("\n  SECURE ACCESS",Colour.CYAN))
+        print("  [9] SSH / Firewall    [12] SSH + TOTP      [13] Retire Ubuntu")
+        print("  [16] Rotate TOTP       [17] Local accounts")
+        print(c("\n  MONITOR",Colour.CYAN))
+        print("  [10] Telegram bot     [14] Daily report    [15] Health now")
+        print(c("\n  INSPECT",Colour.CYAN))
+        print("  [7] Security audit    [8] Beginner guide   [11] Last run")
+        print("  [0] Exit")
+        choice = selection_prompt("Choose an action", tuple(str(n) for n in range(18)), "0")
+        if choice=="16":
+            opts.modules="totp";opts.profile="custom";opts.rotate_totp=True
+            return True
+        if choice=="17":
+            opts.modules="personalize";opts.profile="custom"
+            return True
+        if choice=="13":
+            opts.modules="personalize";opts.profile="custom";opts.retirement_wizard=True
+            return True
+        if choice=="14":
+            opts.modules="health";opts.profile="custom"
+            return True
+        if choice=="15":
+            opts.health_report=True
+            return True
         if choice == "9":
             print("\n  [1] Close previous SSH port (e.g. 22)")
             print("  [2] Configure host firewall")
@@ -5317,6 +5372,21 @@ def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
 def emit_report(report: dict, opts: RunOptions) -> None:
     if opts.report_format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    if report.get("mode")=="last apply" and not opts.status and not opts.verbose:
+        counts={}
+        for item in report.get("results",[]):
+            state=item.get("state","REVIEW");counts[state]=counts.get(state,0)+1
+        print(c("\n  ══ RUN SUMMARY ═══════════════════════════════════════",Colour.CYAN))
+        print("  "+"  |  ".join(f"{state} {count}" for state,count in sorted(counts.items())))
+        for item in report.get("results",[]):
+            if item.get("state") in ("FAILED","REVIEW","NOT_RUN","MANUAL"):
+                print(f"  [{item['state']}] {item['module']}: {item['status']}")
+        checks=report.get("checks",[])
+        if checks:
+            print("  Posture: "+str(sum(x.get("status")=="PASS" for x in checks))+"/"+str(len(checks))+" checks pass (review/unknown/manual not pass)")
+        if report.get("note"): print("  "+report["note"])
+        print("  Details: sudo python3 v4.2-harden.py --status   (or --verbose during apply)")
         return
     print(f"VPS Hardening {report.get('version',SCRIPT_VERSION)} | {report.get('mode','apply')}")
     if "provider" in report:
@@ -5730,7 +5800,7 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                 if not skipped and (not opts._ssh_migration["local_closed"] or not observation.startswith("old unreachable") or opts._ssh_migration.get("history")=="not saved / review"):
                     item["state"]="REVIEW"
                 item["verification"].append(evidence("Provider ingress","Cloud-side rules not modified","MANUAL"))
-    for item in results: show_module_result(item)
+    for item in results: show_module_result(item,detailed=opts.verbose)
     return ssh_port, results
 
 
@@ -6276,6 +6346,770 @@ def setup_totp(runner,opts,info,port,notifier):
         evidence("Independent MFA and fallback logins","Operator confirmed successful key plus OTP and unaffected recovery login with sudo","OPERATOR"))
 
 
+# ---------------------------------------------------------------------------
+# Daily health and security monitoring -- fixed read-only probes, no scans,
+# no package installs, no raw journal, credentials, addresses or process details
+# in Telegram. The report is a snapshot, not proof of security.
+# ---------------------------------------------------------------------------
+HEALTH_DIR = pathlib.Path("/usr/local/lib/vps-hardening")
+HEALTH_AGENT = HEALTH_DIR / "health-agent.py"
+HEALTH_SERVICE = pathlib.Path("/etc/systemd/system/vps-hardening-health.service")
+HEALTH_TIMER = pathlib.Path("/etc/systemd/system/vps-hardening-health.timer")
+HEALTH_MARKER = "# VPS Hardening managed daily health"
+HEALTH_DESTINATION = TELEGRAM_CONF_DIR / "health-destination.json"
+HEALTH_LOCK = pathlib.Path("/run/lock/vps-hardening.lock")
+HEALTH_SERVICE_NAME = "vps-hardening-health.service"
+HEALTH_TIMER_NAME = "vps-hardening-health.timer"
+HEALTH_JOURNAL_LIMIT = 500
+HEALTH_STATES = ("OK", "WARN", "CRITICAL", "REVIEW", "UNKNOWN", "INFO")
+HEALTH_DF = ["df","-P","-l","-x","tmpfs","-x","devtmpfs"]
+HEALTH_DFI = ["df","-Pi","-l","-x","tmpfs","-x","devtmpfs"]
+HEALTH_FAILED_UNITS = ["systemctl","--failed","--no-legend","--plain","--no-pager"]
+HEALTH_CLOCK = ["timedatectl","show","-p","NTPSynchronized","--value"]
+HEALTH_APT = ["apt","list","--upgradable"]
+HEALTH_DPKG = ["dpkg","--audit"]
+HEALTH_SOCKETS = ["ss","-H","-lntu"]
+HEALTH_WG = ["wg","show","all","latest-handshakes"]
+HEALTH_DOCKER = ["docker","ps","-a","--format","{{.Status}}"]
+HEALTH_TIMER_NEXT = ["systemctl","show",HEALTH_TIMER_NAME,"-p","NextElapseUSecRealtime","--value"]
+HEALTH_SERVICE_RESULT = ["systemctl","show",HEALTH_SERVICE_NAME,"-p","Result","-p","ExecMainStatus","-p","ExecMainExitTimestamp"]
+HEALTH_JOURNAL_BASE = ["journalctl","--no-pager","--quiet","--since","24 hours ago","-n",str(HEALTH_JOURNAL_LIMIT),"-o","json","--output-fields=MESSAGE"]
+HEALTH_SSH_JOURNAL = HEALTH_JOURNAL_BASE + ["-u","ssh.service","-u","sshd.service","-u","ssh.socket"]
+HEALTH_ERROR_JOURNAL = HEALTH_JOURNAL_BASE + ["-p","err"]
+HEALTH_SCAN_JOURNAL = ["journalctl","--no-pager","--quiet","--since","8 days ago","-n","1","-o","json","--output-fields=MESSAGE"]
+HEALTH_AIDE_JOURNAL = [x if x!="8 days ago" else "48 hours ago" for x in HEALTH_SCAN_JOURNAL]
+
+
+class HealthRunner(ReadOnlyRunner):
+    """Commands are allowlisted and bounded; never run a scanner or refresh APT."""
+    def run(self, argv, **kwargs):
+        args=[str(x) for x in argv]
+        kwargs["check"]=False
+        kwargs["timeout"]=min(kwargs.get("timeout") or 5,5)
+        kwargs["env"]={"LC_ALL":"C","LANG":"C"}
+        exact=(HEALTH_DF,HEALTH_DFI,HEALTH_FAILED_UNITS,HEALTH_CLOCK,HEALTH_APT,HEALTH_DPKG,
+               HEALTH_SOCKETS,HEALTH_SSH_JOURNAL,HEALTH_ERROR_JOURNAL,HEALTH_WG,HEALTH_DOCKER,HEALTH_TIMER_NEXT,HEALTH_SERVICE_RESULT)
+        extra=(args in exact or
+               args==HEALTH_AIDE_JOURNAL+["-t","vps-aide"] or any(args==HEALTH_SCAN_JOURNAL+["-t",name] for name in ("vps-rootkit","vps-lynis")) or
+               (len(args)==4 and args[:3]==["sshd","-T","-C"] and
+                re.fullmatch(r"user=[a-z_][a-z0-9_-]{0,31},host=localhost,addr=127\.0\.0\.1,lport=[0-9]{1,5}",args[3])))
+        if extra:
+            if not self.exists(args[0]): return CommandResult(args,127)
+            try: return CommandRunner.run(self,args,**kwargs)
+            except (HardeningError,OSError): return CommandResult(args,1)
+        return super().run(args,**kwargs)
+
+
+def health_row(group,control,status,detail):
+    if status not in HEALTH_STATES: status="UNKNOWN"
+    return {"group":group,"control":control,"status":status,"detail":detail}
+
+
+def health_percent(value):
+    return "CRITICAL" if value>=95 else "WARN" if value>=85 else "OK"
+
+
+def health_df(result):
+    """Return count and largest utilization, never paths or device names."""
+    if not result.ok: return None
+    rows=result.stdout.splitlines()[1:]
+    values=[]
+    for row in rows:
+        fields=row.split(None,5)
+        if len(fields)!=6 or not re.fullmatch(r"\d+%",fields[4]): return None
+        value=int(fields[4][:-1])
+        if not 0<=value<=100: return None
+        values.append(value)
+    return (len(values),max(values)) if values else None
+
+
+def health_resources(runner):
+    rows=[]
+    add=lambda control,status,detail: rows.append(health_row("Health",control,status,detail))
+    try:
+        load=os.getloadavg()
+        cores=os.cpu_count() or 1
+        # Load is runnable/uninterruptible work, not CPU utilization percent.
+        normalized=load[0]/cores
+        add("Load","WARN" if normalized>=1.5 else "OK",f"1/5/15m {load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}; {cores} vCPU")
+    except OSError: add("Load","UNKNOWN","Unavailable")
+    try:
+        uptime=int(float(pathlib.Path("/proc/uptime").read_text().split()[0]))
+        add("Uptime","INFO",f"{uptime//86400}d {(uptime%86400)//3600}h")
+    except (OSError,ValueError,IndexError): add("Uptime","UNKNOWN","Unavailable")
+    try:
+        mem={}
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            key,_,value=line.partition(":")
+            if key in ("MemTotal","MemAvailable","SwapTotal","SwapFree"): mem[key]=int(value.split()[0])
+        total,avail=mem["MemTotal"],mem["MemAvailable"]
+        if not 0<=avail<=total or total<=0: raise ValueError()
+        used=round(100*(total-avail)/total)
+        add("RAM",health_percent(used),f"{used}% used; {avail//1024} MiB available")
+        swap,free=mem["SwapTotal"],mem["SwapFree"]
+        if not 0<=free<=swap: raise ValueError()
+        if swap:
+            used=round(100*(swap-free)/swap)
+            add("Swap",health_percent(used),f"{used}% used")
+        else: add("Swap","INFO","Not configured")
+    except (OSError,ValueError,KeyError,IndexError):
+        add("Memory/swap","UNKNOWN","Could not fully inspect")
+    for label,cmd in (("Local disk",HEALTH_DF),("Local inodes",HEALTH_DFI)):
+        result=health_df(runner.run(cmd,check=False))
+        if result:
+            count,pct=result
+            add(label,health_percent(pct),f"Worst {pct}% across {count} visible local filesystems")
+        else: add(label,"UNKNOWN","Filesystem utilization unavailable")
+    result=runner.run(HEALTH_FAILED_UNITS,check=False)
+    if result.ok:
+        count=sum(1 for line in result.stdout.splitlines() if re.search(r"\bfailed\b",line))
+        add("Failed systemd units","WARN" if count else "OK",str(count)+" observed")
+    else: add("Failed systemd units","UNKNOWN","Unavailable")
+    clock=runner.run(HEALTH_CLOCK,check=False)
+    synced=clock.stdout.strip() if clock.ok else ""
+    add("Clock","OK" if synced=="yes" else "WARN" if synced=="no" else "UNKNOWN",
+        "NTP synchronized" if synced=="yes" else "Not synchronized" if synced=="no" else "Unavailable")
+    add("Reboot","WARN" if REBOOT_REQUIRED_FILE.exists() else "INFO",
+        "Reboot required marker present" if REBOOT_REQUIRED_FILE.exists() else "No reboot-required marker; not proof no reboot needed")
+    return rows
+
+
+def managed_mfa_user():
+    """Return the exact, verified managed policy target or None; never read OTP secrets."""
+    try:
+        verify_root_config(SSH_CONFIG_MAIN)
+        content=SSH_CONFIG_MAIN.read_text()
+        if TOTP_START not in content: return None
+        matches=re.findall(r"(?m)^"+re.escape(TOTP_START)+r"\nMatch User ([a-z_][a-z0-9_-]{0,31})\n",content)
+        if len(matches)!=1 or not valid_personal_username(matches[0]): return None
+        _,_,existing=read_totp_configuration(matches[0])
+        return matches[0] if existing and local_account(matches[0]) else None
+    except (HardeningError,OSError,ValueError): return None
+
+
+def health_access(runner,info):
+    rows=[]
+    add=lambda control,status,detail: rows.append(health_row("Security",control,status,detail))
+    try:
+        target=managed_mfa_user()
+        raw=runner.run(["sshd","-T"],check=False)
+        ports=re.findall(r"(?m)^port (\d+)$",raw.stdout) if raw.ok else []
+        if target and len(ports)==1:
+            # Sample one local context only; don't depend on the sender's SSH_CONNECTION.
+            result=runner.run(["sshd","-T","-C",f"user={target},host=localhost,addr=127.0.0.1,lport={ports[0]}"],check=False)
+            values={}
+            for line in result.stdout.splitlines():
+                parts=line.split(None,1)
+                if len(parts)==2:
+                    k,v=parts
+                    values[k]=values[k]+" "+v if k=="allowusers" and k in values else v
+            account=local_account(target)
+            secret=totp_secret_file(account) if account else None
+            # Owner/mode/type only. Do not read the TOTP file in the monitor.
+            meta=secret.lstat() if secret else None
+            protected=bool(meta and stat.S_ISREG(meta.st_mode) and meta.st_uid==account.pw_uid and
+                           stat.S_IMODE(meta.st_mode) in (0o400,0o600) and meta.st_nlink==1)
+            correct=result.ok and mfa_effective(values,True) and protected and pam_totp_module_available()
+            add("Managed MFA","OK" if correct else "WARN","Key + OTP observed in sampled effective context; no live login tested" if correct else "Policy, module or enrollment metadata not verified")
+            managed=single_admin_file()
+            sole=(managed.is_file() and not managed.is_symlink() and managed.stat().st_uid==0 and
+                  not managed.stat().st_mode&0o022 and managed.read_text()==single_admin_content(target) and
+                  values.get("allowusers","").split()==[target])
+            add("Exclusive SSH","OK" if sole and correct else "WARN",
+                "Managed sole-admin allowlist observed in sampled context" if sole and correct else "Finish default-account retirement; another SSH access path may remain")
+        else:
+            add("Managed MFA","REVIEW","Managed personal-admin MFA not verified")
+        if info.os_id=="ubuntu":
+            old=local_account("ubuntu")
+            if old is None: add("Default Ubuntu account","OK","Local account absent")
+            else:
+                expiry=old_account_expiry("ubuntu")
+                expired=bool(expiry and int(expiry)<=int(time.time()//86400))
+                add("Default Ubuntu account","REVIEW" if expired else "WARN",
+                    "Expired; removal/reboot task pending" if expired else "Present, not expired; verify retirement workflow")
+    except (HardeningError,OSError,ValueError,AttributeError): add("Account access","UNKNOWN","Could not fully inspect; review locally")
+    return rows
+
+
+def health_audit_groups(runner,info):
+    """Aggregate existing read-only checks without forwarding raw descriptions."""
+    checks=audit_posture(runner,info)
+    groups={
+        "SSH baseline":lambda n:n.startswith("SSH ") or n.startswith("Legacy TCP/") or n.startswith("Recorded old TCP/"),
+        "Host firewall":lambda n:n=="Host firewall",
+        "Kernel protections":lambda n:n.startswith(("kernel.","net.","fs.")),
+        "Intrusion protection":lambda n:n.startswith(("Fail2ban","CrowdSec","Intrusion prevention")),
+        "Automatic updates":lambda n:n.startswith(("apt-daily","Unattended upgrades")),
+        "AppArmor":lambda n:n.startswith("AppArmor"),
+        "Kernel auditing":lambda n:n.startswith("Auditd"),
+        "VPN":lambda n:n=="WireGuard",
+        "Mount protections":lambda n:"tmpfs protection" in n,
+        "Container policy":lambda n:n=="Container port policy",
+    }
+    rows=[]
+    for control,match in groups.items():
+        selected=[x for x in checks if match(x["control"])]
+        if not selected:
+            rows.append(health_row("Security",control,"INFO","Not observed / optional or unavailable"))
+            continue
+        passed=sum(x["status"]=="PASS" for x in selected)
+        unknown=sum(x["status"]=="UNKNOWN" for x in selected)
+        review=len(selected)-passed-unknown
+        status="REVIEW" if review else "UNKNOWN" if unknown else "OK"
+        rows.append(health_row("Security",control,status,f"{passed}/{len(selected)} observed checks pass; {review} review, {unknown} unknown"))
+    rows.append(health_row("Security","Cloud firewall / IAM","REVIEW","Provider control plane not accessed; inspect manually"))
+    return rows
+
+
+def health_journal(result):
+    if not result.ok: return None
+    messages=[]
+    for line in result.stdout.splitlines():
+        try:
+            obj=json.loads(line)
+            if not isinstance(obj,dict): return None
+            message=obj.get("MESSAGE")
+            if not isinstance(message,str): return None
+            messages.append(message)
+        except (ValueError,TypeError): return None
+    return messages
+
+
+def health_events(runner):
+    rows=[]
+    add=lambda control,status,detail: rows.append(health_row("Activity",control,status,detail))
+    for label,cmd,ssh in (("System errors (24h)",HEALTH_ERROR_JOURNAL,False),("SSH failures (24h)",HEALTH_SSH_JOURNAL,True)):
+        messages=health_journal(runner.run(cmd,check=False))
+        if messages is None:
+            add(label,"UNKNOWN","Journal unavailable");continue
+        count=sum(bool(re.search(r"(?i)failed (?:password|publickey|keyboard-interactive)|invalid user|authentication failure|pam_setcred\(\)",m)) for m in messages) if ssh else len(messages)
+        capped=len(messages)>=HEALTH_JOURNAL_LIMIT
+        add(label,"WARN" if count else "REVIEW" if capped else "INFO",
+            f"{count} matched in {len(messages)} records"+(" (sample capped)" if capped else " (observed, not exhaustive)"))
+    result=runner.run(["fail2ban-client","status","sshd"],check=False)
+    if result.ok:
+        fields={k.lower():int(v) for k,v in re.findall(r"(?i)(Currently failed|Total failed|Currently banned|Total banned):\s*(\d+)",result.stdout)}
+        if len(fields)==4:
+            add("Fail2ban counters","INFO",f"{fields['currently banned']} banned now; {fields['total failed']} failures since jail start")
+        else: add("Fail2ban counters","UNKNOWN","Counters not recognized")
+    else: add("Fail2ban counters","INFO","No responding SSH jail; see protection check")
+    sockets=runner.run(HEALTH_SOCKETS,check=False)
+    if sockets.ok:
+        tcp=sum(line.startswith("tcp ") for line in sockets.stdout.splitlines())
+        udp=sum(line.startswith("udp ") for line in sockets.stdout.splitlines())
+        add("Listening sockets","INFO",f"{tcp} TCP / {udp} UDP entries; external exposure not tested")
+    else: add("Listening sockets","UNKNOWN","Socket inspection unavailable")
+    return rows
+
+
+def health_optional_services(runner,info):
+    rows=[]
+    for binary,service,name in (("aa-status","apparmor","AppArmor service"),("auditctl","auditd","Auditd service")):
+        if runner.exists(binary):
+            active=runner.capture(["systemctl","is-active",service])
+            rows.append(health_row("Security",name,"OK" if active=="active" else "REVIEW",
+                                   "Active" if active=="active" else "Service activity not verified"))
+    if info.has_wireguard or runner.exists("wg"):
+        result=runner.run(HEALTH_WG,check=False)
+        times=[]
+        if result.ok:
+            for line in result.stdout.splitlines():
+                parts=line.split()
+                if len(parts)!=3 or not parts[2].isdigit():
+                    times=None;break
+                times.append(int(parts[2]))
+        if not result.ok or times is None:
+            rows.append(health_row("Activity","VPN handshakes","UNKNOWN","WireGuard status unavailable"))
+        elif times:
+            recent=sum(0<t<=time.time() and time.time()-t<=86400 for t in times)
+            rows.append(health_row("Activity","VPN handshakes","INFO",f"{recent}/{len(times)} peers observed in last 24h; idle peers may be normal"))
+        else: rows.append(health_row("Activity","VPN handshakes","INFO","No configured peers observed"))
+    if info.has_docker:
+        data=runner.run(HEALTH_DOCKER,check=False)
+        if data.ok:
+            statuses=[line.lower() for line in data.stdout.splitlines() if line.strip()]
+            running=sum(line.startswith("up ") for line in statuses)
+            unhealthy=sum("unhealthy" in line or line.startswith(("restarting","dead")) for line in statuses)
+            rows.append(health_row("Activity","Containers","WARN" if unhealthy else "INFO",f"{running}/{len(statuses)} running; {unhealthy} unhealthy/restarting/dead"))
+        else: rows.append(health_row("Activity","Containers","UNKNOWN","Container query unavailable"))
+    if HEALTH_TIMER.is_file():
+        active=runner.capture(["systemctl","is-active",HEALTH_TIMER_NAME])
+        enabled=runner.capture(["systemctl","is-enabled",HEALTH_TIMER_NAME])
+        next_run=runner.capture(HEALTH_TIMER_NEXT)
+        good=active=="active" and enabled=="enabled" and next_run and next_run.lower() not in ("n/a","0","infinity")
+        rows.append(health_row("Maintenance","Daily timer","OK" if good else "WARN",
+                               "Enabled, active, next trigger observed" if good else "Timer not fully verified"))
+        service=runner.run(HEALTH_SERVICE_RESULT,check=False)
+        values=dict(line.split("=",1) for line in service.stdout.splitlines() if "=" in line) if service.ok else {}
+        timestamp=values.get("ExecMainExitTimestamp","").strip()
+        if timestamp and timestamp.lower() not in ("n/a","0"):
+            success=values.get("Result")=="success" and values.get("ExecMainStatus")=="0"
+            rows.append(health_row("Maintenance","Daily delivery service","OK" if success else "WARN",
+                                   "Previous service exit successful (API delivery accepted)" if success else "Previous service exit not successful"))
+        else: rows.append(health_row("Maintenance","Daily delivery service","INFO","No completed service exit observed in this snapshot"))
+    return rows
+
+
+def health_package_rows(runner):
+    rows=[]
+    result=runner.run(HEALTH_APT,check=False)
+    # apt list reads existing APT metadata; no network refresh.
+    try:
+        index=[p.stat().st_mtime for p in pathlib.Path("/var/lib/apt/lists").iterdir() if p.is_file() and
+               (p.name.endswith("_InRelease") or "_Packages" in p.name)]
+        age=max(0,int((time.time()-max(index))//86400)) if index else None
+    except OSError: age=None
+    listing=result.stdout.splitlines()
+    if result.ok and listing and listing[0].startswith("Listing") and age is not None:
+        entries=[line for line in listing[1:] if line.strip()]
+        if any("/" not in line or "[upgradable from:" not in line for line in entries):
+            rows.append(health_row("Maintenance","Cached updates","UNKNOWN","APT output not recognized"))
+        else:
+            count=len(entries)
+            rows.append(health_row("Maintenance","Cached updates","WARN" if count or age>2 else "INFO",
+                                   f"{count} package upgrades visible; index file newest {age}d old (not a security-only count)"))
+    else: rows.append(health_row("Maintenance","Cached updates","UNKNOWN","APT metadata absent/unavailable; no refresh performed"))
+    dpkg=runner.run(HEALTH_DPKG,check=False)
+    rows.append(health_row("Maintenance","Package consistency","WARN" if dpkg.ok and dpkg.stdout.strip() else "OK" if dpkg.ok else "UNKNOWN",
+                           "Incomplete package items reported" if dpkg.ok and dpkg.stdout.strip() else "No dpkg audit findings observed" if dpkg.ok else "Unavailable"))
+    return rows
+
+
+def health_latest_states(limit=80):
+    """Use recent root-owned run history, not just a health-only last apply."""
+    result={}
+    directory=STATE_DIR_DEFAULT/"runs"
+    try:
+        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid!=0 or directory.stat().st_mode&0o022: return result
+        paths=sorted(directory.glob("*.json"),reverse=True)[:limit]
+        for p in paths:
+            if p.is_symlink() or not p.is_file() or p.stat().st_uid!=0 or p.stat().st_mode&0o022 or p.stat().st_size>2*1024*1024: continue
+            try:
+                data=json.loads(p.read_text())
+                if not isinstance(data,dict): continue
+                for item in data.get("results",[]):
+                    if not isinstance(item,dict): continue
+                    name=item.get("module")
+                    state=item.get("state")
+                    if name in MODULES and name not in result and state in ("VERIFIED","PRESERVED","REVIEW","FAILED","MANUAL"):
+                        result[name]=state
+            except (ValueError,OSError,TypeError): continue
+    except OSError: pass
+    return result
+
+
+def health_scan_rows(runner):
+    rows=[]
+    cron_active=runner.capture(["systemctl","is-active","cron"])=="active"
+    for name,cron,tag in (("AIDE",AIDE_CRON,"vps-aide"),("Rootkit",RKHUNTER_CRON,"vps-rootkit"),("Lynis",LYNIS_CRON,"vps-lynis")):
+        try:
+            safe=cron.is_file() and not cron.is_symlink() and cron.stat().st_uid==0 and not cron.stat().st_mode&0o022 and bool(cron.stat().st_mode&0o111)
+        except OSError: safe=False
+        if not safe:
+            rows.append(health_row("Maintenance",name,"INFO","Managed scan schedule not observed"));continue
+        if not cron_active:
+            rows.append(health_row("Maintenance",name,"WARN","Managed scan file present, cron activity not verified"));continue
+        window=HEALTH_AIDE_JOURNAL if tag=="vps-aide" else HEALTH_SCAN_JOURNAL
+        journal=health_journal(runner.run(window+["-t",tag],check=False))
+        if not journal:
+            rows.append(health_row("Maintenance",name,"UNKNOWN","Scheduled file observed; recent scanner event not verified"));continue
+        msg=journal[-1].lower()
+        if any(word in msg for word in ("found issues","detected changes","exited","below threshold")):
+            state,detail="WARN","Recent scanner event requires local review"
+        elif "lynis audit:" in msg:
+            match=re.search(r"index=(\d{1,3})",msg)
+            score=int(match.group(1)) if match and int(match.group(1))<=100 else None
+            state,detail=("WARN" if score<65 else "INFO",f"Recent index {score}/100; not a compliance score") if score is not None else ("REVIEW","Recent audit event; index unavailable")
+        elif any(word in msg for word in ("check passed","completed without matched indicators")):
+            state,detail="INFO","Recent completion recorded; findings not independently assessed"
+        else: state,detail="REVIEW","Recent event not recognized; inspect locally"
+        rows.append(health_row("Maintenance",name,state,detail))
+    states=health_latest_states()
+    # No raw exception texts, paths, prompt answers or history payloads.
+    failed=sorted(n for n,s in states.items() if s=="FAILED" and n!="health")
+    rows.append(health_row("Maintenance","Previous hardening failures","WARN" if failed else "INFO" if states else "UNKNOWN",
+                           ", ".join(failed) if failed else "None recorded in recent observed module outcomes" if states else "No trusted run history observed"))
+    return rows
+
+
+def collect_health_report(runner=None):
+    global _DRY_RUN
+    runner=runner or HealthRunner()
+    previous=_DRY_RUN
+    _DRY_RUN=True  # provider detection must not probe for a primary IP
+    try: info=gather_system_info(runner)
+    finally: _DRY_RUN=previous
+    rows=[]
+    for group,collector,args in (
+        ("Health",health_resources,(runner,)),("Security",health_audit_groups,(runner,info)),
+        ("Security",health_access,(runner,info)),("Activity",health_events,(runner,)),
+        ("Activity",health_optional_services,(runner,info)),
+        ("Maintenance",health_package_rows,(runner,)),("Maintenance",health_scan_rows,(runner,))):
+        try: rows.extend(collector(*args))
+        except (HardeningError,OSError,ValueError,TypeError,IndexError): rows.append(health_row(group,"Inspection","UNKNOWN","Inspection unavailable"))
+    return {"version":SCRIPT_VERSION,"timestamp":_dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+            "host":re.sub(r"[^A-Za-z0-9.-]","_",info.hostname)[:63] or "VPS",
+            "provider":info.provider.value,"rows":rows}
+
+
+def render_health_report(report):
+    rows=report["rows"]
+    counts={s:sum(r["status"]==s for r in rows) for s in HEALTH_STATES}
+    status="CRITICAL" if counts["CRITICAL"] else "ATTENTION" if counts["WARN"] or counts["REVIEW"] or counts["UNKNOWN"] else "OBSERVED OK"
+    lines=[f"VPS GUARD | {status}",f"{report['host']} · {report['provider'].upper()} · {report['timestamp']}",
+           f"{counts['OK']} OK · {counts['WARN']} WARN · {counts['CRITICAL']} CRIT · {counts['REVIEW']} REVIEW · {counts['UNKNOWN']} UNKNOWN"]
+    for group in ("Health","Security","Activity","Maintenance"):
+        lines+=["",group.upper()]
+        for r in rows:
+            if r["group"]==group: lines.append(f"[{r['status']}] {r['control']}: {r['detail']}")
+    lines+=["","Read-only snapshot; no cloud/API access test or full malware scan. UNKNOWN/REVIEW is not a pass."]
+    return "\n".join(lines)
+
+
+def health_destination_content(cfg):
+    return json.dumps({"chat_id":cfg.chat_id,"token_sha256":hashlib.sha256(cfg.token.encode()).hexdigest()},sort_keys=True)+"\n"
+
+
+def health_destination_matches(cfg):
+    if not cfg: return False
+    try:
+        secure_health_dir(HEALTH_DESTINATION.parent)
+        verify_root_config(HEALTH_DESTINATION)
+        if stat.S_IMODE(HEALTH_DESTINATION.stat().st_mode)!=0o600 or HEALTH_DESTINATION.stat().st_nlink!=1 or HEALTH_DESTINATION.stat().st_size>1024:
+            return False
+        return HEALTH_DESTINATION.read_text()==health_destination_content(cfg)
+    except (HardeningError,OSError,ValueError): return False
+
+
+def health_private_send(cfg,report,runner):
+    # Confirm a private destination before releasing any server information.
+    if runner.dry_run: return False,"read_only"
+    if not cfg or not re.fullmatch(r"[1-9][0-9]{0,19}",cfg.chat_id): return False,"private_chat_required"
+    notifier=TelegramNotifier(cfg,runner)
+    chat=notifier.api("getChat",{"chat_id":cfg.chat_id})
+    if not chat.ok: return False,chat.category or "invalid_response"
+    if not isinstance(chat.result,dict) or str(chat.result.get("id"))!=str(cfg.chat_id) or chat.result.get("type")!="private":
+        return False,"private_chat_required"
+    # Multiple bounded messages if necessary, never truncate a security finding.
+    text=render_health_report(report)
+    chunks=[];current=""
+    for line in text.splitlines():
+        if len(line)>3600: return False,"invalid_report"
+        if current and len(current)+len(line)+1>3600:
+            chunks.append(current);current=""
+        current=current+"\n"+line if current else line
+    if current: chunks.append(current)
+    for i,part in enumerate(chunks,1):
+        prefix=f"({i}/{len(chunks)}) " if len(chunks)>1 else ""
+        result=notifier.api("sendMessage",{"chat_id":cfg.chat_id,"text":prefix+part,"disable_web_page_preview":True})
+        if not result.ok: return False,result.category or "invalid_response"
+        data=result.result.get("chat") if isinstance(result.result,dict) else None
+        if not isinstance(data,dict) or str(data.get("id"))!=str(cfg.chat_id) or data.get("type")!="private":
+            return False,"invalid_response"
+    return True,"delivered"
+
+
+def health_units(hourminute):
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",hourminute): raise HardeningError("Use HH:MM in 24-hour time")
+    service=textwrap.dedent(f"""\
+        {HEALTH_MARKER}
+        [Unit]
+        Description=VPS Hardening daily health report
+        Wants=network-online.target
+        After=network-online.target
+        StartLimitIntervalSec=15min
+        StartLimitBurst=5
+
+        [Service]
+        Type=oneshot
+        User=root
+        Group=root
+        UMask=0077
+        ExecStart=/usr/bin/python3 -I {HEALTH_AGENT} --health-send
+        TimeoutStartSec=300
+        Restart=no
+        RestartForceExitStatus=75
+        RestartSec=2min
+        NoNewPrivileges=true
+        ProtectSystem=strict
+        ProtectHome=read-only
+        DevicePolicy=closed
+        ProtectKernelTunables=true
+        ProtectKernelModules=true
+        ProtectControlGroups=true
+        RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+        ReadWritePaths=/run/lock -/run/xtables.lock
+        """)
+    timer=textwrap.dedent(f"""\
+        {HEALTH_MARKER}
+        [Unit]
+        Description=Send daily VPS health report
+
+        [Timer]
+        OnCalendar=*-*-* {hourminute}:00
+        Persistent=true
+        AccuracySec=1min
+        Unit={HEALTH_SERVICE_NAME}
+
+        [Install]
+        WantedBy=timers.target
+        """)
+    return service,timer
+
+
+def secure_health_dir(path):
+    for parent in reversed([path,*path.parents]):
+        if parent.is_symlink() or not parent.is_dir() or parent.stat().st_uid!=0 or parent.stat().st_mode&0o022:
+            raise HardeningError("Monitoring installation directory is not securely root controlled")
+
+
+def setup_health(runner,opts,info,notifier):
+    log().section("Daily health report • Telegram")
+    cfg=TelegramConfig.load()
+    if not cfg or not re.fullmatch(r"[1-9][0-9]{0,19}",cfg.chat_id):
+        return outcome("private Telegram setup required first","REVIEW",evidence("Destination","Run --modules telegram and pair a private chat","REVIEW"))
+    secure_health_dir(TELEGRAM_CONF_DIR)
+    print("  Daily read-only checks: resources, systemd, SSH/MFA, firewall, updates, logs and scanner history.")
+    print("  Sends only summarized findings to your paired private chat. No tokens, IPs, keys, raw logs or usernames.")
+    if not prompt_yes_no("Enable the daily Telegram report?",default=False):
+        return outcome("skipped / daily report declined","SKIPPED")
+    tz=runner.capture(["timedatectl","show","-p","Timezone","--value"])
+    print("  Schedule uses the VPS clock ("+(tz if re.fullmatch(r"[A-Za-z0-9_+/-]{1,80}",tz or "") else "local timezone")+").")
+    default="08:00"
+    if HEALTH_TIMER.is_file() and not HEALTH_TIMER.is_symlink():
+        match=re.search(r"(?m)^OnCalendar=\*-\*-\* ((?:[01]\d|2[0-3]):[0-5]\d):00$",HEALTH_TIMER.read_text())
+        if match: default=match[1]
+    when=prompt_input("Daily report time (HH:MM)",default=default,validate=lambda x:bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",x)))
+    service_text,timer_text=health_units(when)
+    for path in (HEALTH_SERVICE,HEALTH_TIMER):
+        if path.exists() or path.is_symlink():
+            verify_root_config(path)
+            if not path.read_text().startswith(HEALTH_MARKER+"\n"): raise HardeningError("Existing unmanaged monitoring unit; refusing replacement")
+    active_value=runner.run(["systemctl","is-active",HEALTH_TIMER_NAME],check=False).stdout.strip()
+    enabled_value=runner.run(["systemctl","is-enabled",HEALTH_TIMER_NAME],check=False).stdout.strip()
+    timer_active=active_value=="active"
+    enabled=enabled_value=="enabled"
+    if active_value not in ("active","inactive","failed","unknown","") or enabled_value not in ("enabled","disabled","not-found","") or timer_active!=enabled:
+        raise HardeningError("Existing daily timer is in a nonstandard state; review before changing")
+    if runner.run(["systemctl","is-active",HEALTH_SERVICE_NAME],check=False).stdout.strip() in ("active","activating","deactivating"):
+        raise HardeningError("A health report is running; retry when it finishes")
+    # Test the exact report and intended chat before persistence.
+    ok,reason=health_private_send(cfg,collect_health_report(),runner)
+    if not ok:
+        return outcome("daily report delivery failed; scheduler unchanged","FAILED",evidence("Telegram delivery","Private report was not accepted; review token/chat/connectivity","FAILED"))
+    if not prompt_yes_no("Did the HEALTH report appear in your intended private Telegram chat?",default=False):
+        return outcome("daily report delivery unconfirmed; scheduler unchanged","REVIEW",evidence("Telegram receipt","Not confirmed; schedule not changed","REVIEW"))
+    secure_health_dir(HEALTH_DESTINATION.parent)
+    if HEALTH_DESTINATION.exists() or HEALTH_DESTINATION.is_symlink():
+        verify_root_config(HEALTH_DESTINATION)
+        if stat.S_IMODE(HEALTH_DESTINATION.stat().st_mode)!=0o600 or HEALTH_DESTINATION.stat().st_nlink!=1:
+            raise HardeningError("Unsafe existing health destination consent file")
+    secure_health_dir(HEALTH_DIR.parent)
+    HEALTH_DIR.mkdir(mode=0o755,exist_ok=True)
+    secure_health_dir(HEALTH_DIR)
+    if HEALTH_AGENT.exists() or HEALTH_AGENT.is_symlink():
+        verify_root_config(HEALTH_AGENT)
+        if "HEALTH_MARKER = "+repr(HEALTH_MARKER) not in HEALTH_AGENT.read_text() and 'HEALTH_MARKER = "'+HEALTH_MARKER+'"' not in HEALTH_AGENT.read_text():
+            raise HardeningError("Existing unmanaged health agent; refusing replacement")
+    source=pathlib.Path(__file__).read_text()
+    bm=backup()
+    def restore_timer():
+        runner.run(["systemctl","daemon-reload"])
+        if enabled: runner.run(["systemctl","enable","--now",HEALTH_TIMER_NAME])
+    bm.register_undo("restore previous health timer",restore_timer)
+    if enabled:
+        runner.run(["systemctl","stop",HEALTH_TIMER_NAME])
+    destination=health_destination_content(cfg)
+    atomic_write(HEALTH_DESTINATION,destination,0o600)
+    atomic_write(HEALTH_AGENT,source,0o600)
+    atomic_write(HEALTH_SERVICE,service_text,0o644)
+    atomic_write(HEALTH_TIMER,timer_text,0o644)
+    for path,expected,mode in ((HEALTH_DESTINATION,destination,0o600),(HEALTH_AGENT,source,0o600),(HEALTH_SERVICE,service_text,0o644),(HEALTH_TIMER,timer_text,0o644)):
+        verify_root_config(path)
+        if path.read_text()!=expected or stat.S_IMODE(path.stat().st_mode)!=mode: raise HardeningError("Daily health configuration readback failed")
+    if not health_destination_matches(cfg): raise HardeningError("Destination consent readback not verified")
+    runner.run(["systemd-analyze","verify",str(HEALTH_SERVICE),str(HEALTH_TIMER)],timeout=30)
+    bm.register_undo("disable candidate daily timer",lambda:runner.run(["systemctl","disable","--now",HEALTH_TIMER_NAME]))
+    runner.run(["systemctl","daemon-reload"])
+    runner.run(["systemctl","enable","--now",HEALTH_TIMER_NAME])
+    if runner.capture(["systemctl","is-enabled",HEALTH_TIMER_NAME])!="enabled" or runner.capture(["systemctl","is-active",HEALTH_TIMER_NAME])!="active":
+        raise HardeningError("Daily timer enablement/activity not verified")
+    next_run=runner.capture(["systemctl","show",HEALTH_TIMER_NAME,"-p","NextElapseUSecRealtime","--value"])
+    if not next_run or next_run.lower() in ("n/a","0","infinity"): raise HardeningError("No next daily report time observed")
+    print("  Next: "+next_run)
+    print("  To test the installed service after this run: sudo systemctl start "+HEALTH_SERVICE_NAME)
+    return outcome("daily timer active; initial private report confirmed; installed service test pending","REVIEW",
+                   evidence("Telegram delivery","API verified private destination and report"),
+                   evidence("Receipt","Operator confirmed private report arrival","OPERATOR"),
+                   evidence("Monitoring files","Root-owned agent and units verified; systemd-analyze verify passed"),
+                   evidence("Daily schedule","Enabled, active; next run observed at "+when+" VPS local time"),
+                   evidence("Service execution","Initial direct report delivered; scheduled execution must be tested separately","MANUAL"))
+
+
+def health_cli(opts):
+    if os.geteuid()!=0:
+        print("Use sudo to inspect privileged health/security controls.",file=sys.stderr)
+        return EXIT_PREREQ
+    if opts.health_report:
+        try: report=collect_health_report()
+        except (HardeningError,OSError,ValueError,TypeError):
+            print("Health inspection unavailable; review permissions and system utilities.",file=sys.stderr)
+            return EXIT_PARTIAL
+        print(json.dumps(report,indent=2) if opts.report_format=="json" else render_health_report(report))
+        return EXIT_OK if not any(r["status"] in ("WARN","CRITICAL","REVIEW","UNKNOWN") for r in report["rows"]) else EXIT_FINDINGS
+    # A time-triggered snapshot must not report half-completed SSH transactions.
+    # The apply lock exists as root-only; open read-only so no files are created.
+    try:
+        lockpath=HEALTH_LOCK
+        fd=os.open(lockpath,os.O_RDONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"rb") as lock:
+            st=os.fstat(lock.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o077:
+                raise HardeningError("Unsafe apply lock")
+            try: fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Daily health report deferred: hardening apply in progress.",file=sys.stderr)
+                return 75  # systemd retries lock contention only; never uncertain Telegram sends
+            cfg=TelegramConfig.load()
+            if not health_destination_matches(cfg):
+                print("Daily report paused: Telegram destination changed or consent missing. Rerun --modules health.",file=sys.stderr)
+                return EXIT_PARTIAL
+            ok,reason=health_private_send(cfg,collect_health_report(),HealthRunner())
+        if not ok:
+            print("Daily health report failed: private delivery not confirmed.",file=sys.stderr)
+            return EXIT_PARTIAL
+        print("Daily health report delivered to verified private Telegram chat.")
+        return EXIT_OK
+    except (HardeningError,OSError,ValueError):
+        print("Daily health report failed: inspect local configuration and service journal.",file=sys.stderr)
+        return EXIT_PARTIAL
+
+
+# A wizard does not remove the account in the MFA transaction. Each run
+# advances one guarded stage using the proven v4.2.9 retirement functions.
+def retirement_stage(runner,info,port):
+    if info.os_id!="ubuntu":
+        return "unsupported"
+    old=local_account("ubuntu")
+    if old is None: return "done"
+    target=managed_mfa_user()
+    caller=os.environ.get("SUDO_USER","")
+    if not target: return "mfa-needed"
+    if caller!=target: return "switch-user"
+    operator=local_account(target)
+    require_managed_totp(runner,operator,port)
+    if not exclusive_admin_policy(runner,target,port): return "restrict"
+    expiry=old_account_expiry("ubuntu")
+    if not expiry or int(expiry)>int(time.time()//86400): return "expire"
+    if not retirement_reboot_verified(operator,old,expiry):
+        # If expired outside the tool, expiry must be observed and the
+        # checkpoint recorded by stage 2 before deletion is offered.
+        receipt=read_retirement_receipt()
+        if not receipt or not all(receipt.get(k)==v for k,v in {'admin_uid':operator.pw_uid,'old_uid':old.pw_uid,'expiry':expiry}.items()):
+            return "expire"
+        return "reboot"
+    return "remove"
+
+
+def retirement_menu_task(info):
+    # Read-only hint only; stage-specific verification happens in the wizard.
+    if info.os_id=="ubuntu" and local_account("ubuntu") is not None and managed_mfa_user():
+        print(c("  ACTION REQUIRED",Colour.YELLOW)+"  Default Ubuntu account remains. Finish account retirement [13].")
+
+
+def retirement_next_message():
+    print(c("\n  NEXT TASK  ·  Secure the remaining SSH access",Colour.YELLOW))
+    print("  Personal MFA is configured. Ubuntu may still accept key-only SSH.")
+    print("  Log in as your personal administrator, test serial-console password + sudo,")
+    print("  then run: sudo python3 v4.2-harden.py --retire-default-account")
+    print("  The wizard first denies old SSH access, then expires and removes Ubuntu in separate verified stages.")
+
+
+def retirement_wizard(runner,opts,info,port):
+    if opts.modules!="personalize":
+        raise HardeningError("Account retirement must run alone")
+    log().section("Finish secure access • Ubuntu retirement")
+    stage=retirement_stage(runner,info,port)
+    if stage=="unsupported":
+        return outcome("default account wizard is Ubuntu-only","MANUAL",evidence("Account policy","Other provider/distro default accounts require separate review","MANUAL"))
+    if stage=="done":
+        return outcome("default Ubuntu account absent","PRESERVED",evidence("Default account","Local ubuntu account absent"))
+    if stage=="mfa-needed":
+        print("  First complete the personal administrator's SSH key + TOTP enrollment.")
+        return outcome("personal MFA required first","REVIEW",evidence("Next step","Run --modules totp and verify both factors","REVIEW"))
+    if stage=="switch-user":
+        print("  You must start the wizard while logged in directly as the personal MFA administrator.")
+        retirement_next_message()
+        return outcome("replacement login required","REVIEW",evidence("Next step","Reconnect as the personal MFA administrator","REVIEW"))
+    if stage=="reboot":
+        print("  Step 2 complete: Ubuntu expired. Reboot manually with verified console access.")
+        print("  Test new MFA login, sudo, console and services after reboot, then rerun this wizard.")
+        return outcome("waiting for verified post-expiry reboot","REVIEW",evidence("Next step","Reboot with tested recovery path; rerun wizard","REVIEW"))
+    labels={"restrict":"Step 1/3 — Block all SSH except the personal MFA administrator",
+            "expire":"Step 2/3 — Expire Ubuntu (reversible, retains files)",
+            "remove":"Step 3/3 — Remove expired Ubuntu account after reboot (retains files)"}
+    print("  "+labels[stage])
+    if stage=="expire":
+        print("  Close remaining Ubuntu sessions first. Never force logout or remove an account running services.")
+    if not prompt_yes_no("Continue with this step?",default=False):
+        return outcome("skipped / retirement task declined","SKIPPED")
+    if stage=="restrict":
+        if not prompt_yes_no("Are your TOTP seed and recovery codes private (replace them first if ever shared)?",default=False):
+            print("  Keep recovery access; use --rotate-totp before retiring Ubuntu.")
+            return outcome("skipped / authenticator privacy not confirmed","SKIPPED")
+        result=finalize_single_admin(runner,opts,info,port)
+        if result.state in ("VERIFIED","PRESERVED"):
+            print("  NEXT: Close Ubuntu sessions and rerun --retire-default-account from the personal MFA account.")
+        return result
+    return retire_ubuntu(runner,opts,info,port,delete=stage=="remove")
+
+
+def rotate_managed_totp(runner,opts,info,port):
+    """Explicit rotation for compromised enrollment while a recovery admin works.
+    Never back up/reinstate an exposed seed, print it, or modify the SSH/PAM policy.
+    """
+    log().section("Replace exposed authenticator enrollment")
+    if opts.modules!="totp":
+        raise HardeningError("Authenticator rotation must run alone")
+    target=managed_mfa_user()
+    if not target: raise HardeningError("Managed personal MFA policy not verified")
+    if single_admin_file().exists() or single_admin_file().is_symlink():
+        raise HardeningError("This rotation workflow requires the unaffected recovery SSH account before exclusive access; use provider console and reviewed recovery procedure for sole-admin rotation")
+    account=local_account(target)
+    require_managed_totp(runner,account,port)
+    caller=os.environ.get("SUDO_USER","")
+    fallback=choose_totp_account(runner,"Verified recovery administrator",caller if caller and caller!=target and mfa_username(caller) else None)
+    if fallback.pw_name==target or not mfa_effective(ssh_context_values(runner,fallback.pw_name,port),False):
+        raise HardeningError("A distinct unaffected key-only sudo recovery administrator is required")
+    if not mfa_login_check(fallback.pw_name,port,"unaffected recovery key"):
+        return outcome("skipped / recovery login unverified","SKIPPED")
+    print("  Keep the verified recovery session and console open. The old code and emergency codes will stop working.")
+    print("  Do not record, screenshot, paste or share the new QR, seed, code or recovery codes.")
+    if not prompt_yes_no("Replace the enrolled seed and emergency recovery codes now?",default=False):
+        return outcome("skipped / rotation declined","SKIPPED")
+    if not runner.exists("google-authenticator") or not runner.exists("runuser"):
+        raise HardeningError("Existing authenticator enrollment tool unavailable")
+    secret=totp_secret_file(account)
+    if not validate_totp_secret(account):
+        raise HardeningError("Existing enrollment not verified")
+    # Only compare seeds in memory; never retain a backup of the exposed value.
+    old_seed=secret.read_text().splitlines()[0]
+    result=runner.run(["runuser","-u",target,"--","google-authenticator","-t","-d","-r","3","-R","30","-w","3","-Q","ansi","-e","5"],capture=False,check=False,timeout=300)
+    if not result.ok or not validate_totp_secret(account):
+        return outcome("rotation not verified; keep recovery account and retry privately","FAILED",
+                       evidence("Enrollment","New enrollment not confirmed; no SSH policy changed","FAILED"))
+    if secret.read_text().splitlines()[0]==old_seed:
+        return outcome("rotation not performed / previous seed still present","REVIEW",evidence("Enrollment","New seed not observed","REVIEW"))
+    del old_seed
+    if not mfa_login_check(target,port,"SSH key PLUS newly enrolled authenticator code"):
+        return outcome("new seed enrolled but login unverified; use retained recovery access","REVIEW",evidence("Enrollment","Seed replaced; fresh MFA login pending","REVIEW"))
+    if not mfa_login_check(fallback.pw_name,port,"unaffected recovery key"):
+        return outcome("new MFA login confirmed; fallback login requires review","REVIEW",evidence("Recovery","Independent fallback login unconfirmed","REVIEW"))
+    return outcome("authenticator seed replaced; fresh MFA login verified","VERIFIED",
+                   evidence("Enrollment","Different owner-only seed verified; new recovery codes generated by authenticator CLI"),
+                   evidence("Independent login","New key + authenticator code and recovery key logins confirmed","OPERATOR"))
+
+
 def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                port: str, notifier: TelegramNotifier) -> Any:
     simple = {
@@ -6291,6 +7125,8 @@ def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemI
                  "wireguard": setup_wireguard, "geoip": setup_geoip}
     if name == "telegram":
         return setup_telegram(runner, opts, info)
+    if name == "health":
+        return setup_health(runner,opts,info,notifier)
     if name == "personalize":
         return personalize_vps(runner, opts, info, port)
     if name in simple:
@@ -6298,6 +7134,7 @@ def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemI
     elif name in with_port:
         return with_port[name](runner, opts, info, port, notifier)
     elif name=="totp":
+        if opts.rotate_totp: return rotate_managed_totp(runner,opts,info,port)
         return setup_totp(runner,opts,info,port,notifier)
     elif name=="fwknop":
         # Legacy global PAM mutation is not safe for multi-user/cloud-managed
@@ -6350,6 +7187,8 @@ def main(argv: Sequence[str]) -> int:
         except (HardeningError, KeyboardInterrupt) as exc:
             print(f"Cancelled before apply: {exc}", file=sys.stderr)
             return EXIT_USER_ABORT
+    if opts.health_report or opts.health_send:
+        return health_cli(opts)
     try:
         chosen = selected_modules(opts)
     except HardeningError as e:
@@ -6393,10 +7232,9 @@ def main(argv: Sequence[str]) -> int:
             report.update(provider=info.provider.value, provider_evidence=info.provider_evidence,
                           os=info.os_pretty_name, architecture=info.arch)
             print(f"Selected {len(chosen)} module(s): " + ", ".join(chosen))
-            for name in chosen:
-                print(f"  {name}: {MODULES[name]}")
-            print("Only the selected modules run. Optional/lab modules can change services and are not VM-tested.")
-            print("Some modules ask additional questions during apply. Guidance-only entries will not activate the feature.")
+            if opts.verbose:
+                for name in chosen: print(f"  {name}: {MODULES[name]}")
+            print("  Only selected modules run; additional safety confirmations remain.")
             if not prompt_yes_no("Proceed with this plan? Package installation is not reversible by configuration rollback.", default=False):
                 code = EXIT_USER_ABORT
                 return code
@@ -6421,30 +7259,37 @@ def main(argv: Sequence[str]) -> int:
                     if not prompt_yes_no(f"Run experimental {name} module on this lab host?", default=False):
                         item={"module":name,"status":"experimental module declined","state":"SKIPPED","verification":[],"seconds":0}
                         results.append(item)
-                        show_module_result(item)
+                        show_module_result(item,detailed=opts.verbose)
                         continue
                 bm = init_backup(runner)
                 try:
-                    log().section("Module: " + name)
                     result = run_module(name, runner, opts, info, port, notifier)
                     item=checked_result(name,result,time.monotonic()-started)
                     if isinstance(result.notifier,TelegramNotifier): notifier=result.notifier
                     bm.commit()
                     item["backup"]=str(bm.session_dir)
                     results.append(item)
-                    show_module_result(item)
+                    show_module_result(item,detailed=opts.verbose)
                 except BaseException as exc:
                     bm.rollback()
                     item={"module":name,"status":"failed / rollback incomplete" if bm.rollback_errors else "failed / rollback attempted",
                           "state":"FAILED","verification":[],"seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)}
                     results.append(item)
-                    show_module_result(item)
+                    show_module_result(item,detailed=opts.verbose)
                     if optional_failure_can_continue(name,exc,bm.rollback_errors):
                         log().warn_ui(f"{name}: optional local tool failed; configuration rollback reported no errors. Continuing unrelated modules; packages may remain installed.")
                     else:
                         raise
                 finally:
                     BACKUP = None
+            if any(r["module"]=="totp" and r["state"] in ("VERIFIED","PRESERVED") for r in results) and info.os_id=="ubuntu" and local_account("ubuntu") is not None:
+                retirement_next_message()
+                try:
+                    if prompt_yes_no("Finish Ubuntu retirement as your next separate task?",default=False):
+                        print("  Next command: sudo python3 v4.2-harden.py --retire-default-account")
+                    else: print("  Deferred. The dashboard will keep showing the retirement task.")
+                except (HardeningError,KeyboardInterrupt):
+                    print("  Retirement deferred; no account change made.")
             report["ssh_port"] = port
             if getattr(opts,"_ssh_migration",None): report["ssh_migration"]=opts._ssh_migration
             report["checks"] = audit_posture(ReadOnlyRunner(), info)
@@ -6460,7 +7305,9 @@ def main(argv: Sequence[str]) -> int:
                     print("  Run processed selections with FAILED modules; inspect evidence and retry only those controls.")
                 else:
                     print("  Run completed with review findings. REVIEW is not a crash; check the listed controls before claiming hardening is complete.")
-            print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
+            if opts.verbose or {"ssh","firewall","ssh-cleanup"} & set(chosen):
+                print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
+            if "totp" not in chosen: retirement_menu_task(info)
         except KeyboardInterrupt:
             log().warn_ui("Interrupted; completed checkpoints remain committed. Inspect the console and backups.")
             code = EXIT_USER_ABORT

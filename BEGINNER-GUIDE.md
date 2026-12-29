@@ -1,4 +1,4 @@
-# Beginner guide — VPS Hardening v4.2.4
+# Beginner guide — VPS Hardening v4.3.0
 
 This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs, not an antivirus or compliance certification. Cloud provider detection changes the operator instructions; the tool does not access or alter cloud accounts. **Start on a disposable test VPS with a verified recovery console and a restorable backup.**
 
@@ -97,3 +97,16 @@ An already enrolled user's private authenticator file may be 0400 or 0600. Both 
 ## If the authenticator code is accepted but the SSH connection closes
 
 The v4.2.8 report showed fatal PAM credential establishment denial after both factors passed. v4.2.9 corrects this specific credential-phase failure and performs a private credential preflight. Keep the current Ubuntu session and provider console open. Verify fallback and target key-only login after rollback, then retry only the TOTP module. Use the same explicit private key with IdentitiesOnly=yes and disable connection sharing. A successful TCP connection, code prompt, or accepted code is not enough: open a new shell and verify whoami and sudo id -u (0). Do not retire Ubuntu until the personal MFA login and console work. If an old managed PAM block is still active, restore the original verified recovery checkpoint through the console rather than stacking policy.
+
+
+## Already installed v4.2.9? Use these shortcuts
+
+Do not rerun all hardening. Use `sudo python3 v4.2-harden.py` for the compact dashboard.
+
+- **16 / --rotate-totp**: if the old seed, QR or emergency codes were ever shown to others, replace them privately while the tested fallback user and console still work. Verify a new login with your existing SSH key and fresh new authenticator code. Never share the enrollment terminal output. This workflow intentionally refuses rotation after sole-admin access is enabled.
+- **13 / --retire-default-account**: log in as the replacement MFA administrator, test its provider console password and sudo, then run the wizard. Step 1 blocks new Ubuntu SSH access; step 2 expires Ubuntu only after its remaining processes/sessions are closed; step 3 removes the expired account after a manual verified reboot. Rerun the wizard for each stage. Declining leaves recovery access intact.
+- **14 / --modules health**: reuse your verified private Telegram bot, confirm the actual report and choose a schedule (08:00 by default on the VPS clock). Run `sudo systemctl start vps-hardening-health.service` once after apply and check Telegram and the service journal. No full scans or package/network changes occur during daily reporting. Use `sudo systemctl list-timers vps-hardening-health.timer --all` to see the next trigger.
+- **15 / --health-report**: preview the local health/security snapshot without Telegram delivery. Review/unknown findings use exit code 4, not a crash. View full JSON with `--report-format json`.
+- If a bot's token/chat changes, rerun health setup to verify the destination. Pause the scheduled report with `sudo systemctl disable --now vps-hardening-health.timer`.
+
+Keep local console access and backups. Use `--verbose` on apply or `--status` afterward for full implementation evidence. Share only sanitized status summaries, never a complete enrollment or credential transcript.
