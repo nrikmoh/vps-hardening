@@ -17,9 +17,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install real PAM authenticator for native dispatch tests
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpam-google-authenticator
       - name: Compile source and tests
-        run: python -m py_compile v4.2-harden.py tests/test_hardening.py tests/test_verification.py tests/test_network_ux.py tests/test_ssh_staged.py tests/test_mfa_telegram_recovery.py tests/test_sole_admin.py
+        run: python -m py_compile v4.2-harden.py tests/test_hardening.py tests/test_verification.py tests/test_network_ux.py tests/test_ssh_staged.py tests/test_mfa_telegram_recovery.py tests/test_sole_admin.py tests/test_pam_credentials.py
       - name: Run isolated regression tests (never apply as root)
+        env:
+          VPS_HARDEN_REQUIRE_REAL_PAM: "1"
         run: python -m unittest discover -s tests -v
       - name: Verify OCI plan JSON
         run: python v4.2-harden.py --dry-run --provider oracle --report-format json | python -m json.tool

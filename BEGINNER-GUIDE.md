@@ -92,4 +92,8 @@ If SSH migration was already confirmed, do not repeat it. Run `sudo python3 v4.2
 
 ## TOTP enrollment file permissions
 
-An already enrolled user's private authenticator file may be 0400 or 0600. Both are accepted if the correct owner, regular file, single link and TOTP format are verified. Never display its contents or share emergency codes. The v4.2.7 OCI incident rejected a valid secure mode. Retry only `--modules totp` with v4.2.8; keep the original fallback until activation succeeds.
+An already enrolled user's private authenticator file may be 0400 or 0600. Both are accepted if the correct owner, regular file, single link and TOTP format are verified. Never display its contents or share emergency codes. The v4.2.7 OCI incident rejected a valid secure mode. Retry only `--modules totp` with v4.2.9; keep the original fallback until activation succeeds.
+
+## If the authenticator code is accepted but the SSH connection closes
+
+The v4.2.8 report showed fatal PAM credential establishment denial after both factors passed. v4.2.9 corrects this specific credential-phase failure and performs a private credential preflight. Keep the current Ubuntu session and provider console open. Verify fallback and target key-only login after rollback, then retry only the TOTP module. Use the same explicit private key with IdentitiesOnly=yes and disable connection sharing. A successful TCP connection, code prompt, or accepted code is not enough: open a new shell and verify whoami and sudo id -u (0). Do not retire Ubuntu until the personal MFA login and console work. If an old managed PAM block is still active, restore the original verified recovery checkpoint through the console rather than stacking policy.

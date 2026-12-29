@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.8
+# VPS Hardening v4.2.9
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.8 stabilization candidate. The v4.2.7 OCI trial enrolled the personal TOTP account but rejected a valid owner-only secret-file mode before activation. The validator now accepts 0400 and 0600 and refuses insecure ownership, permissions and file types. Sole-administrator SSH finalization and staged default-account retirement require managed MFA, independent logins, console recovery, and a recorded reboot before removal. 206 isolated regression tests pass. Actual VPS MFA, exclusive-access, reboot and deletion acceptance are still pending.
+> **Release status:** v4.2.9 targeted stabilization candidate. The v4.2.8 OCI trial accepted the correct SSH key and TOTP but failed during PAM credential establishment. The PAM condition now handles PAM_IGNORE without skipping the OTP check, with a private native credential preflight before activation. 215 local tests passed, one real Google Authenticator module test skipped locally and required in CI. Native dispatch uses a test-only audit fixture where kernel audit is unavailable. Live SSH, exclusive-access, reboot and deletion acceptance remain pending.
 
 ## Quick start — beginners
 
@@ -288,7 +288,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.8 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.9 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

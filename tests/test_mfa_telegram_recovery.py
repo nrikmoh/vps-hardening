@@ -128,6 +128,36 @@ class MFA427(Base):
         self.assertEqual(new.replace(h.totp_pam_block("personal"),""),PAM)
         self.assertEqual(h.build_totp_pam(new,COMMON,"personal"),(new,True))
 
+    def test_old_pam_block_requires_recovered_baseline(self):
+        old=h.totp_pam_block("personal").replace("auth_err=ignore ignore=ignore default=die","auth_err=ignore default=die")
+        with self.assertRaisesRegex(h.HardeningError,"Legacy v4.2.7/4.2.8"):
+            h.build_totp_pam(PAM.replace("@include common-auth",old+"@include common-auth"),COMMON,"personal")
+
+    def test_pam_probe_validates_both_accounts_without_writing_system_policy(self):
+        with tempfile.TemporaryDirectory() as td:
+            common=Path(td)/"common-auth";common.write_text(COMMON)
+            runner=mock.Mock()
+            def inspect(argv,**kw):
+                service=Path(argv[-2])/"vps-hardening-credential-probe"
+                self.assertEqual(service.read_text(),h.totp_pam_block("personal")+COMMON)
+                self.assertEqual(service.stat().st_mode&0o777,0o600)
+                return h.CommandResult(argv,0,"PAM_SETCRED_OK\n")
+            runner.run.side_effect=inspect
+            with mock.patch.object(h,"PAM_COMMON_AUTH",common),mock.patch.object(h,"verify_root_config"):
+                h.verify_pam_credential_establishment(runner,"personal",["personal","ubuntu"])
+            self.assertEqual([call.args[0][-1] for call in runner.run.call_args_list],["personal","ubuntu"])
+            self.assertEqual(common.read_text(),COMMON)
+
+    def test_pam_probe_failed_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            common=Path(td)/"common-auth";common.write_text(COMMON)
+            runner=mock.Mock()
+            runner.run.return_value=h.CommandResult([],1,"PAM_SETCRED_FAILED:6:0")
+            with mock.patch.object(h,"PAM_COMMON_AUTH",common),mock.patch.object(h,"verify_root_config"):
+                with self.assertRaisesRegex(h.HardeningError,"before configuration changes"):
+                    h.verify_pam_credential_establishment(runner,"personal",["personal","ubuntu"])
+            runner.run.assert_called_once()
+
     def test_pam_custom_auth_and_other_mfa_refused(self):
         for orig,common in [(PAM+"auth required pam_exec.so\n",COMMON),(PAM,COMMON+"auth required pam_duo.so\n"),(PAM+"@include custom\n",COMMON)]:
             with self.subTest(orig=orig,common=common),self.assertRaises(h.HardeningError):
@@ -171,7 +201,7 @@ class MFA427(Base):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 stack.enter_context(mock.patch.multiple(h,PAM_SSHD=pam,PAM_COMMON_AUTH=common,SSH_CONFIG_MAIN=ssh,SSH_CONFIG_DROPIN_DIR=drop))
-                for name,val in {"verify_root_config":None,"ssh_activation_mode":"socket","sshd_test":True,"verified_ssh_ports":({"29872"},{"29872"}),"verify_managed_ssh_listeners":None,"mfa_login_check":True,"pam_totp_module_available":True,"validate_totp_secret":True,"backup":bm,"NetworkGuard":guard,"atomic_write":None,"activate_ssh_configuration":None,"ssh_marker":None}.items():
+                for name,val in {"verify_root_config":None,"ssh_activation_mode":"socket","sshd_test":True,"verified_ssh_ports":({"29872"},{"29872"}),"verify_managed_ssh_listeners":None,"mfa_login_check":True,"pam_totp_module_available":True,"verify_pam_credential_establishment":None,"validate_totp_secret":True,"backup":bm,"NetworkGuard":guard,"atomic_write":None,"activate_ssh_configuration":None,"ssh_marker":None}.items():
                     stack.enter_context(mock.patch.object(h,name,return_value=val))
                 stack.enter_context(mock.patch.object(h,"choose_totp_account",side_effect=[target,fallback]))
                 stack.enter_context(mock.patch.object(h,"ssh_context_values",side_effect=[BASE,BASE,MFA,BASE]))
