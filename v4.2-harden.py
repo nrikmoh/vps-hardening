@@ -6821,12 +6821,13 @@ def health_units(hourminute):
         StartLimitBurst=5
 
         [Service]
-        Type=oneshot
+        Type=exec
         User=root
         Group=root
         UMask=0077
         ExecStart=/usr/bin/python3 -I {HEALTH_AGENT} --health-send
         TimeoutStartSec=300
+        RuntimeMaxSec=300
         Restart=no
         RestartForceExitStatus=75
         RestartSec=2min

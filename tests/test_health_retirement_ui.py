@@ -179,6 +179,9 @@ class Health430(Base):
         self.assertIn("OnCalendar=*-*-* 08:30:00",timer)
         self.assertIn("Persistent=true",timer)
         self.assertIn("ProtectSystem=strict",service)
+        self.assertIn("Type=exec",service)
+        self.assertIn("RuntimeMaxSec=300",service)
+        self.assertNotIn("Type=oneshot",service)
         self.assertIn("RestartForceExitStatus=75",service)
         self.assertNotIn(CFG.token,service+timer)
         self.assertNotIn("PrivateTmp=true",service)
@@ -325,4 +328,3 @@ class Retirement430(Base):
         self.assertIn("RUN SUMMARY",out.getvalue());self.assertNotIn("Detailed verification",out.getvalue())
         with contextlib.redirect_stdout(io.StringIO()) as out: h.emit_report(r,h.RunOptions(status=True))
         self.assertIn("Detailed verification",out.getvalue())
-
