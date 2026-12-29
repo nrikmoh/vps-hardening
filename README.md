@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.6
+# VPS Hardening v4.2.7
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.6 SSH recovery release candidate. 158 local regression tests passed. A real OCI Ubuntu 24.04.5 test of v4.2.5 reported a failed socket, inactive service and incomplete rollback after attempting migration. This revision changes the network state machine and recovery helper; the new live systemd transition is not yet qualified. Use only a disposable recoverable VM with a tested console and independent SSH session. No cloud firewall APIs are modified.
+> **Release status:** v4.2.7 stabilization candidate. The supplied v4.2.6 OCI run committed the local SSH migration checkpoint with old-port absence and host deny/persistence verified; external and reboot checks remain outstanding. Telegram destination verification failed, TOTP was guidance-only, and rkhunter configuration validation prevented later modules. This candidate addresses those findings, with 185 isolated regression tests passing. Live Telegram, MFA and recovery acceptance are still required. No cloud firewall APIs are modified.
 
 ## Quick start — beginners
 
@@ -21,7 +21,7 @@ The plain apply command now launches a provider-aware menu rather than silently 
 sudo python3 v4.2-harden.py
 ```
 
-Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for the last run report or **0** to cancel without applying.
+Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for the last run report, **12** for scoped TOTP only or **0** to cancel without applying.
 
 The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
 
@@ -117,14 +117,30 @@ The new rollback records exact failed commands, return codes, bounded stderr in 
 
 ## Telegram setup without exposing credentials
 
-Select menu 10 or `sudo python3 v4.2-harden.py --modules telegram`. Choose masked input (recommended): paste with your terminal's supported shortcut (Windows Terminal often Ctrl+Shift+V, or right-click), then press Enter. Stars acknowledge characters, not their contents. Copy only the token from BotFather, no surrounding quotes or line break. Enter numeric chat ID separately; send /start to your bot. If the terminal cannot paste, choose classic invisible input or private file mode:
+Select menu 10 or `sudo python3 v4.2-harden.py --modules telegram`. Choose masked input (recommended): paste with your terminal's supported shortcut (Windows Terminal often Ctrl+Shift+V, or right-click), then press Enter. Stars acknowledge characters, not their contents. Copy only the token from BotFather, no surrounding quotes or line break. Press Enter at the chat-ID prompt for automatic private-chat pairing (recommended), or enter a known numeric chat ID. Open your own bot and send /start; send the unique pairing text shown by the script, then confirm. If the terminal cannot paste, choose classic invisible input or private file mode:
 
 ```bash
 sudo sh -c 'umask 077; nano /root/vps-telegram-input.txt'
 sudo chmod 600 /root/vps-telegram-input.txt
 ```
 
-File line 1 is the bot token, line 2 the numeric chat ID. Select method 3 and enter the file path. The file must be a regular, root-owned mode 0600 file; remove it with `sudo rm /root/vps-telegram-input.txt` after verification. Never pass credentials as CLI arguments or paste them in chat, logs or issue reports. An accepted Telegram getMe and sendMessage are required before storing new credentials. Cancel or choose 0 to skip and continue other modules; three failed input attempts skip. Rotate any credentials that were actually exposed.
+File line 1 is the bot token, line 2 the numeric chat ID or `auto`. Select method 3 and enter the file path. The file must be a regular, root-owned mode 0600 file; remove it with `sudo rm /root/vps-telegram-input.txt` after verification. Never pass credentials as CLI arguments or paste them in chat, logs or issue reports. An accepted Telegram getMe and sendMessage are required before storing new credentials. Cancel or choose 0 to skip and continue other modules; three failed input attempts skip. Rotate any credentials that were actually exposed.
+
+If Telegram accepts the token but not the message, the script classifies API errors without printing secrets. It offers automatic pairing, a corrected ID or a same-destination retry without entering the token again. Pairing requires a unique exact private-chat message. It does not delete webhooks or acknowledge queued updates. Use a dedicated bot without another poller; if an existing poller/webhook is active, use a known chat ID or explicitly resolve the conflict yourself. Test-message acceptance is not human receipt; inspect your Telegram chat and confirm receipt before new credentials are saved. For optional interactive bot deployment, send a fresh `/help` and confirm the reply; group/channel destinations are notification-only. The bot exposes unprivileged `/status` and `/help`, not privileged operations or authentication logs. If an existing active daemon must use new credentials, pause it deliberately before reconfiguration, or reuse the verified existing credentials.
+
+## Per-user SSH TOTP (experimental/lab)
+
+```bash
+sudo python3 v4.2-harden.py --modules totp
+```
+
+Keep two independently verified local sudo administrators, original SSH sessions, tested provider console and a snapshot. Select one administrator to protect and a different unchanged recovery account. The target must already log in with an SSH public key; the current single SSH port is preserved. The script refuses custom PAM stacks, existing custom SSH Match/Include policies and provider-managed keys. It installs the distribution authenticator package, uses an existing valid owner-only TOTP secret or enrolls the selected account interactively. Scan the local QR code or enter the secret privately in an authenticator app; save recovery codes offline. No secret or code belongs in a GitHub issue or run log. Ensure phone/VPS time is synchronized.
+
+After approval an independent 10-minute recovery timer watches the PAM/SSH configuration transition. The target requires a public key **plus** an authenticator code, not a remote account password; the fallback stays key-only. From separate terminals, test key-only rejection once, a new key+OTP login and sudo, and a fallback key login and sudo. Confirm only successful tests; otherwise recovery restores tracked config without modifying the firewall. Enrollment files remain after rollback. Do not retire the recovery administrator or change SSH policies until recovery has been separately qualified. A real OCI and service-mode lab test is still needed; not a general cloud MFA solution.
+
+## Scanner failure isolation
+
+An invalid rkhunter config check remains FAILED, records a private diagnostic under the run backup directory, leaves the managed weekly scanner job unchanged and lets unrelated selections continue. No automatic insecure settings, baseline refresh or arbitrary configuration correction. Review the locally reported option, correct it based on trusted package documentation, then retry only `rootkit`. Package transaction failures, access-control failures and uncertain recovery still halt the run.
 
 ## Advanced quick start
 
@@ -210,7 +226,7 @@ The five added mutation modules are explicit opt-in, labeled lab-only, and are n
 - **APT optimization.** Cache successful repository refresh per run; failed refresh remains retryable; installation uses a lock timeout and a noninteractive package frontend. No global unattended package cleanup or automatic reboot.
 - **Credential protection.** Do not log command arguments or stdout/stderr; Telegram token entry is masked (or hidden/private-file mode); optional service receives its credential via systemd LoadCredential when available. Older systemd images use notifier-only mode. New monitoring scripts use local logs rather than exposing a bot token to curl command lines.
 - **Storage safety.** LUKS module creates a new file-backed lab image only, rejects existing image/mapper names, and optionally enrolls and tests a recovery keyfile. It does not edit boot/mount config or format existing block devices.
-- **Experimental and guide-only controls.** TOTP/SPA restriction is deferred pending per-user VM tests; Livepatch guides official subscription setup; remote syslog creates a disabled example. Original v4.1 remains the historical reference.
+- **Experimental and guide-only controls.** TOTP now has an opt-in per-user implementation subject to VM acceptance; SPA remains guidance-only; Livepatch guides official subscription setup; remote syslog creates a disabled example. Original v4.1 remains the historical reference.
 - **Honest evidence.** Structured plan, audit, last-run state, module durations and explicit review/unknown outcomes.
 
 ## Architecture
@@ -260,7 +276,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.6 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.7 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

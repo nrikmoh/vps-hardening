@@ -1,3 +1,18 @@
+# v4.2.7 consolidation acceptance gates
+
+**Local:** 185 isolated regression fixtures (27 new). They simulate Telegram getMe/sendMessage, HTTP errors, destination correction and private pairing; test scoped PAM and SSH generation, effective-policy rejection, existing secret reuse, auth-only recovery and commit refusal if key-only access is accepted; isolate invalid scanner configuration. They do not execute a real bot/PAM login or change a real server.
+
+**Reported OCI v4.2.6:** local SSH migration checkpoint committed on Ubuntu 24.04.5; old TCP port absent, IPv4 and IPv6 deny/persistence checked, independent key login and sudo confirmed. External observation and reboot verification incomplete. Telegram token accepted but destination rejected HTTP 400; TOTP returned guidance-only; rkhunter config-check returned 1; later modules not run. No exact rkhunter option or Telegram server description was recorded.
+
+**Required real acceptance tests before stable label:**
+
+1. On the verified recoverable OCI lab, retry Telegram alone. Start the bot privately, paste masked token, auto-pair the exact challenge, see the test message in the correct chat. Test wrong destination, retry and no credential write on failure. If requested, deploy the unprivileged daemon and confirm fresh /help and /status responses. Validate refusal of unauthorized chats/webhooks.
+2. Retain two independently verified local sudo admins and console. Enroll target privately or reuse a valid secret. Require SSH key plus TOTP for target, valid-key-only login denied, new key+OTP login and sudo success, fallback key login unchanged. Verify no port/firewall changes. Deliberately reject test confirmation and let timer expire in a separate disposable snapshot; verify original config and access. Repeat in service activation mode, after reboot and on rerun. Do not expose QR, secrets or scratch codes.
+3. Inspect the actual invalid rkhunter option via its local config check, repair using package-specific documentation and re-run scanner. Verify later selected modules are processed even on isolated failure; don't refresh a trust baseline automatically.
+4. Verify external TCP old/new, independent SSH authentication, SSH activation and firewall rules after reboot. Record sanitized evidence, exact commit and environment. Run Python 3.8/3.10/3.12 CI and cloud/provider acceptance gates from previous releases before stable promotion.
+
+---
+
 # v4.2.6 additional acceptance gates
 
 **Reported prior-version incident (sanitized):** On OCI Ubuntu 24.04.5 x86_64, v4.2.5 failed before the independent new-port login. After recovery, TCP/22 was owned by sshd while ssh.socket was failed, ssh.service was inactive/disabled, /run/sshd was missing, and the recovery receipt contained two nonspecific systemctl errors. External TCP tests were positive on both ports but local TCP/29872 was not observed. Actual remote SSH login and failure details remain unverified. Do not treat TCP handshake alone as proof of authentication.

@@ -86,7 +86,7 @@ class VerificationContractTests(Base):
             self.assertTrue(all((x.stat().st_mode & 0o777)==0o600 for x in histories))
 
     def test_guidance_only_has_explicit_manual_result(self):
-        for name in ("totp","fwknop","geoip"):
+        for name in ("fwknop","geoip"):
             with contextlib.redirect_stdout(io.StringIO()):
                 item=h.checked_result(name,h.run_module(name,mock.Mock(),h.RunOptions(),h.SystemInfo(),"22",mock.Mock()),0)
             self.assertEqual(item["state"],"MANUAL")
@@ -100,7 +100,7 @@ class VerificationContractTests(Base):
 class EffectiveConfigurationTests(Base):
     def test_telegram_failed_message_does_not_save_new_credentials(self):
         runner=mock.Mock()
-        with mock.patch.object(h.TelegramConfig,"load",return_value=None),mock.patch.object(h.TelegramConfig,"save") as save,mock.patch.object(h.TelegramNotifier,"verify_token",return_value=True),mock.patch.object(h.TelegramNotifier,"test",return_value=False),mock.patch.object(h,"prompt_yes_no",return_value=True),mock.patch.object(h,"telegram_credentials",return_value=("123:"+("a"*35),"12345")),contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(h.TelegramConfig,"load",return_value=None),mock.patch.object(h.TelegramConfig,"save") as save,mock.patch.object(h.TelegramNotifier,"verify_token",return_value=True),mock.patch.object(h.TelegramNotifier,"test",return_value=False),mock.patch.object(h,"prompt_yes_no",return_value=True),mock.patch.object(h,"telegram_credentials",return_value=("123:"+("a"*35),"12345")),mock.patch.object(h,"selection_prompt",return_value="0"),contextlib.redirect_stdout(io.StringIO()):
             out=h.setup_telegram(runner,h.RunOptions(),h.SystemInfo(hostname="test",primary_ip="192.0.2.1"))
         self.assertEqual(out.state,"FAILED");save.assert_not_called()
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2.6
+VPS Hardening Script v4.2.7
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -64,7 +64,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.6"
+SCRIPT_VERSION = "4.2.7"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -837,7 +837,7 @@ def telegram_credentials() -> Optional[tuple[str, str]]:
         try:
             if method == "3":
                 print("  In a separate root terminal: umask 077; nano /root/vps-telegram-input.txt")
-                print("  Line 1 = bot token; line 2 = numeric chat ID. Save, chmod 600, and remove after setup.")
+                print("  Line 1 = bot token; line 2 = numeric chat ID or auto. Save, chmod 600, and remove after setup.")
                 path = pathlib.Path(prompt_input("Root-owned credential file", default="/root/vps-telegram-input.txt"))
                 token, chat_id = read_telegram_credentials_file(path)
             else:
@@ -848,8 +848,8 @@ def telegram_credentials() -> Optional[tuple[str, str]]:
                 if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{30,}", token):
                     print("  Invalid token format. Copy only the token from BotFather (no quotes or spaces).")
                     continue
-                chat_id = reader("  Numeric chat ID: ")
-            if re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{30,}", token) and re.fullmatch(r"-?[0-9]+", chat_id):
+                chat_id = reader("  Numeric chat ID (Enter = automatic private-chat pairing): ")
+            if re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{30,}", token) and (chat_id.lower() in ("","auto") or re.fullmatch(r"-?[0-9]+", chat_id)):
                 return token, chat_id
             print("  Invalid token or chat ID; values were not displayed or saved.")
         except CredentialCancelled:
@@ -1235,6 +1235,8 @@ class TelegramConfig:
             raise HardeningError("Invalid Telegram credentials format")
         if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", self.hostname) or not re.fullmatch(r"[A-Za-z0-9.:_-]+", self.server_ip):
             raise HardeningError("Unsafe hostname/address in notification configuration")
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != 0 or stat.S_IMODE(path.stat().st_mode) != 0o600)):
+            raise HardeningError("Unsafe existing Telegram credential file; refusing replacement")
         path.parent.mkdir(parents=True, exist_ok=True)
         content = (
             "# VPS Hardening v4.2 — Telegram configuration\n"
@@ -1251,8 +1253,13 @@ class TelegramConfig:
 
     @classmethod
     def load(cls, path: pathlib.Path = TELEGRAM_CONF_FILE) -> Optional["TelegramConfig"]:
-        if not path.is_file():
+        if not path.exists() and not path.is_symlink():
             return None
+        if path.is_symlink() or not path.is_file():
+            raise HardeningError("Unsafe existing Telegram credential path; refusing to load or overwrite")
+        st=path.stat()
+        if st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:
+            raise HardeningError("Existing Telegram credential file must be root-owned and mode 0600; refusing to load or overwrite")
         data: dict[str, str] = {}
         for line in path.read_text().splitlines():
             line = line.strip()
@@ -1270,92 +1277,169 @@ class TelegramConfig:
         )
 
 
+@dataclasses.dataclass
+class TelegramAPIResult:
+    ok: bool
+    result: Any = None
+    category: str = ""
+    status: int = 0
+
+
+def telegram_error(category):
+    return {
+        "chat_not_found":"Chat not found. Open the correct bot, send /start, then use automatic private-chat pairing or correct the chat ID.",
+        "blocked":"The bot is blocked or cannot initiate this conversation. Unblock it, send /start and retry.",
+        "forbidden":"Bot lacks permission in this destination. Use a private chat that started the bot, or check group/channel permissions.",
+        "unauthorized":"Telegram rejected the token; copy the current token from BotFather.",
+        "formatting":"Telegram rejected formatting; retry plain text.",
+        "rate_limit":"Telegram rate limited requests. Wait and retry later; no new credential saved.",
+        "poll_conflict":"A webhook or another poller is using this bot. Use a dedicated bot or manually enter the chat ID; no webhook will be changed.",
+        "network":"Telegram HTTPS request failed. Check DNS, system time, outbound HTTPS and proxy settings.",
+        "invalid_response":"Telegram returned an unexpected response. No success claimed.",
+        "bad_request":"Telegram rejected the request (HTTP 400). Recheck the chat ID and bot access; try automatic pairing.",
+        "no_pair":"Matching private-chat pairing message not found. Send the exact pairing code to your own bot and retry.",
+        "not_observed":"Telegram accepted the message, but receipt in the intended chat was not confirmed. Check the chat and retry.",
+    }.get(category,"Telegram request failed; review bot permissions and connectivity.")
+
+
+def classify_telegram_error(code, description):
+    # Match known phrases but NEVER print arbitrary server-supplied text or URL.
+    text=str(description).lower()
+    if code==401 or "unauthorized" in text: return "unauthorized"
+    if code==429: return "rate_limit"
+    if code==409 or "webhook" in text or "terminated by other" in text: return "poll_conflict"
+    if "chat not found" in text or "chat_id is empty" in text: return "chat_not_found"
+    if "blocked" in text or "can't initiate" in text or "cannot initiate" in text or "user is deactivated" in text: return "blocked"
+    if code==403 or "not enough rights" in text or "not a member" in text: return "forbidden"
+    if "can't parse entities" in text or "can't find end tag" in text or "unsupported start tag" in text: return "formatting"
+    return "bad_request" if code==400 else "invalid_response"
+
+
 class TelegramNotifier:
     def __init__(self, cfg: Optional[TelegramConfig], runner: CommandRunner):
         self.cfg = cfg
         self.runner = runner
+        self.last_error = ""
+        self.bot_username = ""
 
     def _api_url(self, method: str) -> str:
         assert self.cfg
         return f"https://api.telegram.org/bot{self.cfg.token}/{method}"
 
-    def send(self, text: str, *, parse_mode: str = "HTML",
-             silent: bool = False) -> bool:
-        if not self.cfg:
-            return False
-        if self.runner.dry_run:
-            log().info(f"[DRY-RUN] would send Telegram message: {text[:80]}...")
-            return True
-
-        # Telegram hard limit is 4096 chars. Truncate conservatively and strip
-        # any dangling tag so parse_mode=HTML stays valid.
-        payload_text = text
-        if len(payload_text) > 3900:
-            payload_text = payload_text[:3900]
-            last_lt = payload_text.rfind("<")
-            last_gt = payload_text.rfind(">")
-            if last_lt > last_gt:
-                payload_text = payload_text[:last_lt]
-            payload_text += "…"
-
-        payload = json.dumps({
-            "chat_id": self.cfg.chat_id,
-            "text": payload_text,
-            "parse_mode": parse_mode,
-            "disable_notification": silent,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            self._api_url("sendMessage"),
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
+    def api(self, method, payload=None):
+        if not self.cfg or not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}",self.cfg.token):
+            return TelegramAPIResult(False,category="unauthorized")
+        req=urllib.request.Request(self._api_url(method),data=json.dumps(payload or {}).encode("utf-8"),
+                                   headers={"Content-Type":"application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-        except urllib.error.HTTPError as e:
-            if e.code == 400 and parse_mode:
-                log().warn_ui("Telegram HTML send failed (400); retrying as plain text.")
-                payload = json.dumps({
-                    "chat_id": self.cfg.chat_id,
-                    "text": text[:4000],
-                    "disable_notification": silent,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    self._api_url("sendMessage"),
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=10) as resp:
-                        return 200 <= resp.status < 300
-                except Exception as e2:
-                    log().warn_ui("Telegram send failed again (details suppressed)")
-                    return False
-            log().warn_ui("Telegram send failed (details suppressed)")
-            return False
-        except Exception as e:
-            log().warn_ui("Telegram send failed (details suppressed)")
-            return False
- 
+            with urllib.request.urlopen(req,timeout=12) as response:
+                obj=json.loads(response.read(1024*1024).decode("utf-8"))
+                status=getattr(response,"status",200)
+            if not isinstance(obj,dict):
+                return TelegramAPIResult(False,category="invalid_response",status=status)
+            if 200<=status<300 and obj.get("ok") is True and "result" in obj:
+                return TelegramAPIResult(True,obj["result"],status=status)
+            code=obj.get("error_code",status)
+            return TelegramAPIResult(False,category=classify_telegram_error(code,obj.get("description","")),status=code if isinstance(code,int) else 0)
+        except urllib.error.HTTPError as exc:
+            try:
+                obj=json.loads(exc.read(16384).decode("utf-8"))
+                desc=obj.get("description","") if isinstance(obj,dict) else ""
+            except (ValueError,OSError,UnicodeError):
+                desc=""
+            return TelegramAPIResult(False,category=classify_telegram_error(exc.code,desc),status=exc.code)
+        except (OSError,TimeoutError,urllib.error.URLError):
+            return TelegramAPIResult(False,category="network")
+        except (ValueError,TypeError,UnicodeError):
+            return TelegramAPIResult(False,category="invalid_response")
+
+    def report_error(self, result):
+        self.last_error=result.category or "invalid_response"
+        code=f" (HTTP {result.status})" if result.status else ""
+        log().warn_ui("Telegram"+code+": "+telegram_error(self.last_error))
+
+    def send(self,text: str,*,parse_mode: str="HTML",silent: bool=False) -> bool:
+        if not self.cfg: return False
+        if self.runner.dry_run:
+            return False  # No network request or simulated verification.
+        payload={"chat_id":self.cfg.chat_id,"text":text[:3900],"disable_notification":silent}
+        if parse_mode: payload["parse_mode"]=parse_mode
+        result=self.api("sendMessage",payload)
+        if not result.ok and result.category=="formatting" and parse_mode:
+            log().warn_ui("Telegram formatting rejected; retrying plain text.")
+            payload.pop("parse_mode",None)
+            result=self.api("sendMessage",payload)
+        if result.ok and isinstance(result.result,dict):
+            chat=result.result.get("chat")
+            if isinstance(chat,dict) and str(chat.get("id"))==str(self.cfg.chat_id):
+                self.last_error=""
+                return True
+            result=TelegramAPIResult(False,category="invalid_response",status=result.status)
+        self.report_error(result)
+        return False
 
     def test(self) -> bool:
-        return self.send(
-            f"<b>VPS Hardening v4</b>\n"
-            f"Test message from <code>{self.cfg.hostname if self.cfg else 'unknown'}</code>"
-        )
+        # Test plain text, not HTML; Telegram must return the intended chat ID.
+        return self.send(f"VPS Hardening v{SCRIPT_VERSION}: notification test",parse_mode="")
 
     def verify_token(self) -> bool:
-        if not self.cfg:
-            return False
-        if self.runner.dry_run:
-            log().info("[DRY-RUN] would verify Telegram token via getMe")
+        if not self.cfg or self.runner.dry_run: return False
+        result=self.api("getMe")
+        if result.ok and isinstance(result.result,dict) and result.result.get("is_bot") is True:
+            username=result.result.get("username","")
+            self.bot_username=username if isinstance(username,str) and re.fullmatch(r"[A-Za-z0-9_]{5,64}",username) else ""
+            self.last_error=""
             return True
-        try:
-            with urllib.request.urlopen(self._api_url("getMe"), timeout=10) as r:
-                data = json.loads(r.read().decode())
-                return bool(data.get("ok"))
-        except Exception:
-            return False
+        if result.ok: result=TelegramAPIResult(False,category="invalid_response")
+        self.report_error(result)
+        return False
+
+    def pair_private_chat(self):
+        # Non-destructive polling: no offset acknowledgement, no webhook
+        # deletion, no selection of an arbitrary most recent chat.
+        state=self.api("getWebhookInfo")
+        if not state.ok:
+            self.report_error(state); return None
+        if not isinstance(state.result,dict) or not isinstance(state.result.get("url"),str):
+            self.report_error(TelegramAPIResult(False,category="invalid_response"));return None
+        if state.result["url"]:
+            self.report_error(TelegramAPIResult(False,category="poll_conflict"));return None
+        if self.runner.capture(["systemctl","is-active","vps-telegram-bot.service"])=="active":
+            self.report_error(TelegramAPIResult(False,category="poll_conflict"));return None
+        challenge="VPS-"+uuid.uuid4().hex[:12].upper()
+        print("  Open your own bot"+(f" @{self.bot_username}" if self.bot_username else "")+" in Telegram.")
+        print("  In a PRIVATE chat, send /start, then send this exact text:")
+        print("    "+challenge)
+        print("  Do not send your token, SSH key or password to the bot.")
+        for _ in range(3):
+            if not prompt_yes_no("Have you sent the pairing text to your bot?",default=False): return None
+            updates=self.api("getUpdates",{"timeout":0,"limit":100})
+            if not updates.ok:
+                self.report_error(updates);return None
+            matches=matching_private_chats(updates.result,challenge)
+            if len(matches)==1:
+                print("  [VERIFIED] Matching private chat found; numeric ID captured without displaying it.")
+                return next(iter(matches))
+            if len(matches)>1:
+                log().warn_ui("Multiple matching private chats; pairing refused.")
+                return None
+            self.report_error(TelegramAPIResult(False,category="no_pair"))
+        return None
+
+
+def matching_private_chats(updates, challenge):
+    found=set()
+    if not isinstance(updates,list): return found
+    for update in updates:
+        if not isinstance(update,dict): continue
+        msg=update.get("message")
+        if not isinstance(msg,dict) or msg.get("text")!=challenge: continue
+        chat=msg.get("chat");sender=msg.get("from")
+        if not isinstance(chat,dict) or not isinstance(sender,dict): continue
+        ident=chat.get("id")
+        if chat.get("type")=="private" and type(ident) is int and ident>0 and sender.get("id")==ident and sender.get("is_bot") is False:
+            found.add(str(ident))
+    return found
 
 
 def setup_telegram(runner: CommandRunner, opts: RunOptions,
@@ -1371,11 +1455,18 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
         log().info_ui("Existing Telegram configuration found.")
         if not prompt_yes_no("Reconfigure Telegram now?", default=False):
             notifier = TelegramNotifier(existing, runner)
-            if notifier.verify_token():
-                log().ok("Existing Telegram token verified.")
-                return outcome("existing token verified / message delivery not tested","PRESERVED",
-                                evidence("Telegram API","getMe succeeded; no message sent"),notifier=notifier)
-            log().warn_ui("Existing token failed verification. Reconfigure.")
+            if notifier.verify_token() and notifier.test() and prompt_yes_no("Did the test message appear in the intended Telegram chat?",default=False):
+                log().ok("Existing Telegram token and test delivery verified.")
+                bot_checks=deploy_readonly_bot(runner,existing)
+                state="REVIEW" if any(check["status"]=="REVIEW" for check in (bot_checks or [])) else "PRESERVED"
+                return outcome("existing configuration and message delivery verified",state,
+                                evidence("Telegram API","getMe and sendMessage succeeded"),*(bot_checks or []),notifier=notifier)
+            log().warn_ui("Existing token or delivery failed verification. Reconfigure.")
+
+    if existing and runner.capture(["systemctl","is-active","vps-telegram-bot.service"])=="active":
+        log().warn_ui("An existing bot daemon is active. Pause it explicitly before changing credentials; existing configuration retained.")
+        return outcome("existing active daemon must be paused before credential replacement","REVIEW",
+                       evidence("Credential replacement","Existing bot daemon active; no replacement attempted","REVIEW"),notifier=TelegramNotifier(None,runner))
 
     if not prompt_yes_no("Set up Telegram notifications now?", default=False):
         log().info_ui("Skipping Telegram setup.")
@@ -1388,9 +1479,9 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
     print("    3. Copy the HTTP API token (format: 123456789:ABCdef...).")
     print()
     print(c("  How to find your chat ID:", Colour.BOLD))
-    print("    1. Open Telegram and message @userinfobot.")
-    print("    2. Copy your numeric user ID (may be negative for groups).")
-    print("    3. Send /start to your new bot so it can message you.")
+    print("    1. Open your new bot directly and send /start.")
+    print("    2. Leave chat ID blank for secure automatic private-chat pairing.")
+    print("    3. Or enter your numeric chat ID if known (negative IDs for groups).")
     print()
 
     credentials = telegram_credentials()
@@ -1413,32 +1504,69 @@ def setup_telegram(runner: CommandRunner, opts: RunOptions,
     else:
         log().ok("Telegram token verified.")
 
-    if not notifier.test():
-        log().warn_ui("Telegram API did not accept the test message; new credentials not saved.")
+    delivered=False
+    for attempt in range(3):
+        if cfg.chat_id.lower() in ("","auto"):
+            paired=notifier.pair_private_chat()
+            if paired: cfg.chat_id=paired
+        if re.fullmatch(r"-?[0-9]{1,20}",cfg.chat_id):
+            cfg.chat_id=str(int(cfg.chat_id))
+            if notifier.test():
+                if prompt_yes_no("Did the test message appear in the intended Telegram chat?",default=False):
+                    delivered=True
+                    break
+                notifier.last_error="not_observed"
+        if attempt==2: break
+        print("  [1] Pair private chat automatically  [2] Enter another numeric chat ID")
+        print("  [3] Retry same destination after /start or unblock   [0] Stop Telegram setup")
+        choice=selection_prompt("Telegram delivery recovery",("0","1","2","3"),"0")
+        if choice=="0": break
+        if choice=="1":
+            cfg.chat_id="auto"
+        elif choice=="2":
+            try:
+                value=masked_terminal_input("  Numeric chat ID: ")
+            except (CredentialCancelled,HardeningError):
+                break
+            cfg.chat_id=value if re.fullmatch(r"-?[0-9]+",value) else "auto"
+    if not delivered:
+        log().warn_ui("Telegram delivery was not fully verified for the intended chat; new credentials not saved.")
         return outcome("failed message verification / new credentials not saved","FAILED",
                        evidence("Telegram token","getMe succeeded"),
-                       evidence("Test message","sendMessage not accepted; existing configuration retained","FAILED"),
+                       evidence("Test message",telegram_error(notifier.last_error),"FAILED"),
                        notifier=TelegramNotifier(None,runner))
     cfg.save()
     log().ok(f"Telegram configuration saved and verified at {TELEGRAM_CONF_FILE} (mode 0600)")
     bot_checks=deploy_readonly_bot(runner,cfg)
     return outcome("token and test message verified","VERIFIED",
                    evidence("Telegram API","getMe succeeded"),
-                   evidence("Test message","Telegram API accepted sendMessage; operator can inspect chat"),
+                   evidence("Test message","Telegram API accepted sendMessage for the intended chat"),
+                   evidence("Receipt","Operator confirmed message in the intended chat","OPERATOR"),
                    evidence("Configuration","Root-owned mode 0600, saved contents verified"),*(bot_checks or []),notifier=notifier)
 
 
-def deploy_readonly_bot(runner: CommandRunner, cfg: TelegramConfig) -> None:
+def deploy_readonly_bot(runner: CommandRunner, cfg: TelegramConfig) -> Optional[list[dict]]:
     log().subsection("Read-only Telegram bot")
-    if not prompt_yes_no("Deploy optional read-only bot daemon (in addition to notifications)?", default=False):
+    if not cfg.chat_id.isdigit() or int(cfg.chat_id)<=0:
+        log().info_ui("Group/channel notifications supported; interactive server-status bot requires an authorized private chat.")
         return
+    if not prompt_yes_no("Deploy or update optional read-only bot daemon (in addition to notifications)?", default=False):
+        if runner.capture(["systemctl","is-active","vps-telegram-bot.service"])=="active":
+            print("  Existing daemon retained. Send /help to your own bot from Telegram.")
+            confirmed=prompt_yes_no("Did the bot reply to /help?",default=False)
+            return [evidence("Existing read-only bot","Operator confirmed /help reply" if confirmed else "Daemon active, command reply not verified","OPERATOR" if confirmed else "REVIEW")]
+        return
+    state=TelegramNotifier(cfg,runner).api("getWebhookInfo")
+    if not state.ok or not isinstance(state.result,dict) or state.result.get("url")!="":
+        log().warn_ui("Interactive long-polling bot not started: webhook state is conflicting or unverified. Notifications remain usable.")
+        return [evidence("Read-only bot","Webhook/polling compatibility not verified","REVIEW")]
     # systemd credential support is version-dependent. On older systems keep
     # notifier-only; never make the primary configuration world-readable.
     version = runner.capture(["systemctl", "--version"])
     m = re.search(r"systemd (\d+)", version)
     if not m or int(m.group(1)) < 247:
         log().warn_ui("systemd LoadCredential is unavailable; notifier only (no daemon).")
-        return
+        return [evidence("Interactive bot","Systemd credential support unavailable; notifications only","REVIEW")]
     if not runner.capture(["id", "-u", "vpsbot"]):
         runner.run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "vpsbot"])
     bot_dir = pathlib.Path("/opt/vps-telegram-bot")
@@ -1493,8 +1621,11 @@ def deploy_readonly_bot(runner: CommandRunner, cfg: TelegramConfig) -> None:
     runner.run(["systemctl", "restart", "vps-telegram-bot.service"])
     if runner.capture(["systemctl", "is-active", "vps-telegram-bot.service"]) != "active":
         raise HardeningError("Telegram bot service not active")
-    log().ok("Telegram bot started using a scoped systemd credential; check journal locally.")
-    return [evidence("Read-only bot","Systemd service active; test control response from authorized chat separately","VERIFIED")]
+    log().ok("Telegram bot service active using a scoped systemd credential.")
+    print("  In the authorized private Telegram chat, send /help now. Wait for the reply.")
+    confirmed=prompt_yes_no("Did the bot reply to your new /help command?",default=False)
+    return [evidence("Read-only bot service","Systemd service active"),
+            evidence("Interactive command response","Operator confirmed /help reply" if confirmed else "Reply not verified; check service journal locally","OPERATOR" if confirmed else "REVIEW")]
 
 
 READONLY_BOT_SOURCE = r'''#!/usr/bin/env python3
@@ -1502,8 +1633,7 @@ READONLY_BOT_SOURCE = r'''#!/usr/bin/env python3
 VPS Hardening v4.2 — read-only Telegram bot.
 
 Commands (all read-only):
-  /start, /menu, /status, /health, /security, /firewall, /services,
-  /logs, /users, /updates, /help
+  /start, /menu, /status, /help (private authorized chat only)
 
 No command executes privileged actions. There is no /reboot, /ban, /unban.
 All shell-outs go through subprocess.run(..., shell=False) with fixed argv.
@@ -1560,7 +1690,7 @@ def api(method, payload):
         return None
 
 def send(text, kb=None):
-    payload = {"chat_id": CHAT_ID, "text": text[:4000], "parse_mode": "HTML"}
+    payload = {"chat_id": CHAT_ID, "text": text[:4000]}
     if kb:
         payload["reply_markup"] = kb
     api("sendMessage", payload)
@@ -1578,21 +1708,20 @@ def cmd_status():
     disk   = run(["df", "-h", "/"])
     ports  = run(["ss", "-tln"])
     send(
-        f"<b>{HOST}</b>\n"
-        f"<pre>uptime: {uptime}\n\n{mem}\n{disk}\n{ports[:1500]}</pre>"
+        f"{HOST} — server status\n"
+        f"uptime: {uptime}\n\n{mem}\n{disk}\n{ports[:1500]}"
     )
 
 def cmd_help():
     send(
-        "<b>Read-only commands</b>\n"
-        "/status  — uptime, memory, disk, listening ports\n"
-        "/security — ssh, ufw, fail2ban snapshot\n"
-        "/logs    — last 40 lines of auth.log\n"
-        "/help    — this message"
+        "Read-only commands\n"
+        "/status — uptime, memory, disk, listening ports\n"
+        "/help — this message\n"
+        "Privileged firewall and authentication logs must be reviewed locally."
     )
 
 def main():
-    send(f"<b>{HOST} bot online (read-only)</b>\n{datetime.utcnow().isoformat()}Z")
+    send(f"{HOST} bot online (read-only)\n{datetime.utcnow().isoformat()}Z")
     offset = 0
     while True:
         try:
@@ -1604,19 +1733,16 @@ def main():
                 offset = u["update_id"] + 1
                 msg = u.get("message") or {}
                 chat = msg.get("chat") or {}
-                if str(chat.get("id")) != CHAT_ID:
+                sender = msg.get("from") or {}
+                if chat.get("type") != "private" or str(chat.get("id")) != CHAT_ID or str(sender.get("id")) != CHAT_ID or sender.get("is_bot") is not False:
                     continue
                 text = (msg.get("text") or "").strip()
                 if text == "/status":
                     cmd_status()
-                elif text == "/security":
-                    send("<pre>" + run(["ufw", "status", "verbose"])[:1500] + "</pre>")
-                elif text == "/logs":
-                    send("<pre>" + run(["tail", "-n", "40", "/var/log/auth.log"])[:1500] + "</pre>")
                 else:
                     cmd_help()
         except Exception as e:
-            log.error(f"polling error: {e}")
+            log.error("polling error: %s",type(e).__name__)
             time.sleep(5)
 
 if __name__ == "__main__":
@@ -1913,12 +2039,13 @@ def activate_ssh_configuration(runner, expected_ports, *, listener_change=True):
             raise HardeningError(f"Socket declaration mismatch (expected {', '.join(sorted(expected_ports))}; declared {', '.join(sorted(declared)) or 'unknown'}). Keep existing access; manual unit review needed.")
         if not listener_change:
             if ssh_unit_value(runner,"ssh.service","ActiveState")=="active":
-                ssh_marker("ssh-activation.started")
+                ssh_marker("ssh-auth-reload.started")
                 runner.run(["systemctl","reload","ssh.service"])
             ensure_ssh_runtime(runner)
             cfg,live=verified_ssh_ports(runner)
             if cfg!=set(expected_ports) or not cfg<=live:
                 raise HardeningError("Authentication-only SSH update could not verify existing listeners")
+            verify_managed_ssh_listeners(runner,cfg,mode)
             return
         ssh_marker("ssh-activation.started")
         # Stop the listener-owning daemon and socket together. Leaving the
@@ -1934,7 +2061,7 @@ def activate_ssh_configuration(runner, expected_ports, *, listener_change=True):
         if not ssh_socket_active(runner):
             raise HardeningError("SSH socket failed to become active")
     else:
-        ssh_marker("ssh-activation.started")
+        ssh_marker("ssh-activation.started" if listener_change else "ssh-auth-reload.started")
         runner.run(["systemctl","reload","ssh.service"])
         if ssh_unit_value(runner,"ssh.service","ActiveState")!="active":
             raise HardeningError("SSH service failed to remain active")
@@ -3914,7 +4041,19 @@ def setup_rootkit_scanners(runner: CommandRunner, opts: RunOptions,
     if not all(runner.exists(x) for x in ("rkhunter","chkrootkit")):
         raise HardeningError("Rootkit scanner binaries not verified")
     # Preserve existing rkhunter configuration and trusted baseline.
-    runner.run(["rkhunter","--config-check"])
+    config_check=runner.run(["rkhunter","--config-check"],check=False)
+    if not config_check.ok:
+        # Keep raw diagnostics private; package configuration can contain
+        # proxy details. Do not change update security or refresh trust baseline.
+        report=backup().session_dir/"rkhunter-config-check.txt"
+        with report.open("w") as stream:
+            stream.write((config_check.stdout+"\n"+config_check.stderr)[:65536])
+        report.chmod(0o600)
+        log().warn_ui(f"rkhunter configuration check returned {config_check.returncode}; weekly managed cron not installed. Private diagnostic: {report}")
+        log().info_ui("Run sudo rkhunter --config-check locally; review invalid package options. Do not share credentials or disable safety settings.")
+        return outcome("failed rkhunter configuration check / scanner scheduling not changed","FAILED",
+                       evidence("Scanner tools","Both executables found"),
+                       evidence("rkhunter config check",f"Exit {config_check.returncode}; review private diagnostic","FAILED"))
     write_rootkit_cron()
     checks=verify_cron_job(runner,RKHUNTER_CRON)
     return outcome("Rootkit scanners installed; weekly job inspected; findings not assessed",
@@ -4764,7 +4903,7 @@ MODULES = {
     "livepatch": "Guidance only: Ubuntu Livepatch via official Pro client",
     "wireguard": "Experimental: new VPN, preserve existing keys/configuration",
     "fwknop": "Guidance only: SPA deferred pending future VM validation",
-    "totp": "Guidance only: SSH MFA deferred pending per-user VM validation",
+    "totp": "Optional per-local-admin SSH key + TOTP enrollment and guarded activation",
     "luks": "Experimental: create only a new file-backed lab LUKS volume",
     "auditd": "Optional kernel auditing; preserve existing rules",
     "rootkit": "Optional weekly rootkit checks; do not refresh trusted baseline",
@@ -4822,7 +4961,7 @@ BEGINNER_MODULES = {
     "livepatch": "Ubuntu live kernel patching information only. Requires a suitable Ubuntu Pro subscription; no subscription is attached by this script.",
     "wireguard": "Experimental private VPN. Adds network configuration; use a separate lab snapshot and check allowed cloud ports and routes.",
     "fwknop": "Single-packet authorization information only; automatic access restrictions are disabled in this release.",
-    "totp": "Time-based two-factor SSH login information only; automatic system-wide PAM changes are disabled to protect access.",
+    "totp": "Enroll one local administrator in authenticator-based SSH MFA; require key plus code, verified unaffected recovery administrator and timed rollback. Lab validation required.",
     "luks": "Experimental encryption of a NEW lab file image only, never existing disks. Save recovery keys separately; losing them may lose access to data.",
     "auditd": "Record security-related system activity. Logs consume disk space; review existing rules and retention.",
     "rootkit": "Optional rootkit detection tools. False positives are possible; do not treat a scanner result as proof of a clean system.",
@@ -4834,7 +4973,7 @@ BEGINNER_MODULES = {
     "openscap": "Optional compliance-oriented scan. Can take time and memory; a scan does not certify compliance.",
     "aide": "Create or preserve a file integrity baseline after other modules. Initialize only on a known-clean host; can take significant time and storage.",
 }
-GUIDANCE_ONLY = {"livepatch", "fwknop", "totp", "remote-syslog", "geoip", "legacy-review"}
+GUIDANCE_ONLY = {"livepatch", "fwknop", "remote-syslog", "geoip", "legacy-review"}
 
 
 def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
@@ -4934,12 +5073,13 @@ def interactive_plan(opts: RunOptions) -> bool:
         print(c("\n  ── MAINTENANCE ────────────────────────────────────────────",Colour.CYAN))
         print("  [9] SSH / Firewall       Close old port or edit firewall rules")
         print("  [10] Telegram            Configure or retry notifications")
+        print("  [12] TOTP                Enroll and activate per-user SSH MFA")
         print(c("\n  ── INSPECTION (NO CHANGES) ────────────────────────────────",Colour.CYAN))
         print("  [7] Security audit       Inspect current configuration")
         print("  [8] Beginner guide       Safety and provider instructions")
         print("  [11] Last run report     Inspect saved verification evidence")
         print("  [0] Exit                 No changes")
-        choice = selection_prompt("Select mode", tuple(str(n) for n in range(12)), "0")
+        choice = selection_prompt("Select mode", tuple(str(n) for n in range(13)), "0")
         if choice == "9":
             print("\n  [1] Close previous SSH port (e.g. 22)")
             print("  [2] Configure host firewall")
@@ -4952,6 +5092,9 @@ def interactive_plan(opts: RunOptions) -> bool:
             return True
         if choice == "10":
             opts.modules="telegram";opts.profile="custom"
+            return True
+        if choice == "12":
+            opts.modules="totp";opts.profile="custom"
             return True
         if choice == "11":
             opts.status=True
@@ -5205,7 +5348,7 @@ with (base / "recovery.lock").open("a") as lock:
     manifest = json.loads((base / "manifest.json").read_text())
     state = json.loads((base / "network.json").read_text())
     # Disable newly-enabled UFW before restoring original config and rules.
-    if state["ufw_present"] and not state["ufw_active"]:
+    if not state.get("auth_only") and state["ufw_present"] and not state["ufw_active"]:
         run(["ufw", "--force", "disable"])
     for name, record in reversed(list(manifest.items())):
         try:
@@ -5233,16 +5376,26 @@ with (base / "recovery.lock").open("a") as lock:
         except Exception:
             errors.append("restore " + name)
     # Restore exactly saved IPv4/IPv6 tables where available. No native nft flush.
-    for binary in ("iptables", "ip6tables"):
+    for binary in (() if state.get("auth_only") else ("iptables", "ip6tables")):
         snapshot = base / (binary + ".save")
         if snapshot.exists():
             run([binary + "-restore", "-w", "15"], snapshot.read_text())
     config_changed=(base/"ssh-config.changed").exists()
     activation_started=(base/"ssh-activation.started").exists()
+    auth_reloaded=(base/"ssh-auth-reload.started").exists()
     # No unnecessary SSH restart for a firewall-only rollback. New apply
     # never changes enabled states or converts activation modes.
-    if config_changed or activation_started:
+    if config_changed or activation_started or auth_reloaded:
         run(["systemctl","daemon-reload"])
+        if auth_reloaded and not activation_started:
+            # PAM/sshd auth-only rollback: reload daemon if running; never
+            # stop original socket or change its boot mode.
+            if runtime_directory() and run(["sshd","-t"]) is not None:
+                active_daemon=run(["systemctl","is-active","ssh.service"],required=False)
+                if active_daemon is not None and active_daemon.stdout.strip()=="active":
+                    run(["systemctl","reload","ssh.service"])
+                elif not state["ssh_socket"]:
+                    errors.append({"check":"SSH daemon inactive after authentication rollback"})
         if activation_started:
             mode=run(["systemctl","show","-p","KillMode","--value","ssh.service"])
             if mode is None or mode.stdout.strip()!="process":
@@ -5287,19 +5440,22 @@ with (base / "recovery.lock").open("a") as lock:
 
 class NetworkGuard:
     """Timed recovery for the SSH + host-firewall checkpoint, not whole-VM rollback."""
-    def __init__(self, runner: CommandRunner, bm: BackupManager, seconds: int = 600):
+    def __init__(self, runner: CommandRunner, bm: BackupManager, seconds: int = 600, *, auth_only=False):
         self.runner, self.bm, self.seconds = runner, bm, seconds
+        self.auth_only=auth_only
         self.unit = "vps-hardening-recovery-" + uuid.uuid4().hex[:10]
         self.path = bm.session_dir
         self.deadline = 0.0
 
     def arm(self) -> None:
         # Snapshot original config and runtime before any network change.
-        for path in (SSH_CONFIG_MAIN, SSH_CONFIG_DROPIN_DIR, SSH_SOCKET_OVERRIDE_DIR,
-                     UFW_DEFAULT_DIR, pathlib.Path("/etc/default/ufw"),
-                     pathlib.Path("/etc/iptables/rules.v4"), pathlib.Path("/etc/iptables/rules.v6")):
+        paths=[SSH_CONFIG_MAIN,SSH_CONFIG_DROPIN_DIR,SSH_SOCKET_OVERRIDE_DIR]
+        if not self.auth_only:
+            paths.extend([UFW_DEFAULT_DIR,pathlib.Path("/etc/default/ufw"),pathlib.Path("/etc/iptables/rules.v4"),pathlib.Path("/etc/iptables/rules.v6")])
+        for path in paths:
             self.bm.backup_file(path)
-            state = {
+        state = {
+            "auth_only": self.auth_only,
             "ufw_present": self.runner.exists("ufw"),
             "ufw_active": self.runner.exists("ufw") and "Status: active" in self.runner.capture(["ufw","status"]),
             "ssh_socket": ssh_socket_active(self.runner),
@@ -5315,7 +5471,7 @@ class NetworkGuard:
             raise HardeningError("Original SSH listeners cannot be verified for recovery")
         state["ssh_ports"]=sorted(cfg)
         (self.path / "network.json").write_text(json.dumps(state))
-        for binary in ("iptables", "ip6tables"):
+        for binary in (() if self.auth_only else ("iptables", "ip6tables")):
             if self.runner.exists(binary + "-save"):
                 snapshot = self.runner.run([binary + "-save"], check=False)
                 if not snapshot.ok:
@@ -5512,6 +5668,264 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     return ssh_port, results
 
 
+# ---------------------------------------------------------------------------
+# SSH MFA: selected local administrator only, key + TOTP, timed recovery.
+# ---------------------------------------------------------------------------
+PAM_SSHD = pathlib.Path("/etc/pam.d/sshd")
+PAM_COMMON_AUTH = pathlib.Path("/etc/pam.d/common-auth")
+TOTP_START = "# BEGIN VPS HARDENING MANAGED TOTP"
+TOTP_END = "# END VPS HARDENING MANAGED TOTP"
+
+
+def mfa_username(name):
+    return bool(re.fullmatch(r"[a-z][a-z0-9_-]{0,30}",name)) and name not in {"root","daemon","nobody","vpsbot"}
+
+
+def totp_pam_block(user):
+    if not mfa_username(user): raise HardeningError("Invalid local MFA account")
+    # Non-target skips exactly the OTP module, continuing original common-auth.
+    # Target's OTP success terminates auth successfully; all other OTP states
+    # fail closed. No nullok, no owner/permission relaxation, no password bypass
+    # for other users. SSH still requires publickey first via Match User.
+    return (f"{TOTP_START}\n"
+            f"auth [success=1 auth_err=ignore default=die] pam_succeed_if.so quiet user != {user}\n"
+            "auth [success=done default=die] pam_google_authenticator.so noskewadj\n"
+            f"{TOTP_END}\n")
+
+
+def totp_ssh_block(user):
+    if not mfa_username(user): raise HardeningError("Invalid local MFA account")
+    return (f"{TOTP_START}\n"
+            f"Match User {user}\n"
+            "    AuthenticationMethods publickey,keyboard-interactive:pam\n"
+            "    PubkeyAuthentication yes\n"
+            "    PasswordAuthentication no\n"
+            "    KbdInteractiveAuthentication yes\n"
+            f"{TOTP_END}\n")
+
+
+def without_managed_totp(text,block):
+    if TOTP_START not in text and TOTP_END not in text: return text,False
+    if text.count(TOTP_START)!=1 or text.count(TOTP_END)!=1 or block not in text:
+        raise HardeningError("Existing/custom TOTP managed block differs; manual review required")
+    return text.replace(block,"",1),True
+
+
+def pam_auth_lines(text):
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def build_totp_pam(original,common_auth,user):
+    block=totp_pam_block(user)
+    base,existing=without_managed_totp(original,block)
+    lines=pam_auth_lines(base)
+    includes=[line for line in lines if line.startswith("@include ")]
+    auth=[line for line in lines if re.match(r"^-?auth\s",line)]
+    if auth or includes.count("@include common-auth")!=1 or any(x not in {"@include common-auth","@include common-account","@include common-session","@include common-password"} for x in includes):
+        raise HardeningError("Nonstandard SSH PAM authentication stack; refusing automatic MFA")
+    allowed={"pam_unix.so","pam_deny.so","pam_permit.so","pam_cap.so"}
+    common=pam_auth_lines(common_auth)
+    if not common or any(not re.match(r"^-?auth\s",line) for line in common):
+        raise HardeningError("Nonstandard common-auth includes; refusing automatic MFA")
+    for line in common:
+        mods=re.findall(r"(?:^|\s)([A-Za-z0-9_.-]+\.so)(?:\s|$)",line)
+        if len(mods)!=1 or mods[0] not in allowed:
+            raise HardeningError("Existing custom/common-auth policy not bypassed by TOTP")
+    if not any("pam_unix.so" in line for line in common):
+        raise HardeningError("Standard local PAM password stack not verified")
+    # Keep the original common-auth and all account/session/password rules.
+    new,count=re.subn(r"(?m)^(\s*@include[ \t]+common-auth[ \t]*)$",lambda m:block+m.group(1).lstrip("\n"),base)
+    if count!=1: raise HardeningError("Cannot locate exact SSH PAM common-auth include")
+    if existing and new != original:
+        raise HardeningError("Existing managed TOTP PAM block is not immediately before common-auth; manual review required")
+    return new,existing
+
+
+def build_totp_sshd(original,dropins,user):
+    block=totp_ssh_block(user)
+    base,existing=without_managed_totp(original,block)
+    if existing and not original.rstrip().endswith(block.rstrip()):
+        raise HardeningError("Existing managed SSH Match block is not at EOF; manual review required")
+    for content in [base,*dropins]:
+        for line in content.splitlines():
+            directive=line.split("#",1)[0].strip()
+            if not directive: continue
+            if re.match(r"(?i)^Match\b",directive):
+                raise HardeningError("Custom SSH Match policy detected; automatic per-user MFA refused")
+            if re.match(r"(?i)^Include\b",directive) and directive.split()[1:]!=["/etc/ssh/sshd_config.d/*.conf"]:
+                raise HardeningError("Custom SSH Include policy detected; automatic MFA refused")
+    return base.rstrip()+"\n\n"+block,existing
+
+
+def ssh_context_values(runner,user,port):
+    source=admin_source_cidr() or "127.0.0.1/32"
+    addr=str(ipaddress.ip_network(source,strict=False).network_address)
+    result=runner.run(["sshd","-T","-C",f"user={user},host=localhost,addr={addr},lport={port}"])
+    return dict(line.split(None,1) for line in result.stdout.splitlines() if len(line.split(None,1))==2)
+
+
+def mfa_effective(values, enabled):
+    return (values.get("usepam")=="yes" and values.get("pubkeyauthentication")=="yes" and
+            values.get("passwordauthentication")=="no" and values.get("authorizedkeyscommand")=="none" and
+            values.get("trustedusercakeys")=="none" and
+            values.get("kbdinteractiveauthentication")==("yes" if enabled else "no") and
+            (values.get("authenticationmethods")=="publickey,keyboard-interactive:pam" if enabled else
+             values.get("authenticationmethods") in ("any","publickey")))
+
+
+def totp_secret_file(account):
+    home=pathlib.Path(account.pw_dir)
+    if home.is_symlink() or not home.is_dir() or home.stat().st_uid!=account.pw_uid:
+        raise HardeningError("Account home ownership/path unverified")
+    return home/".google_authenticator"
+
+
+def validate_totp_secret(account):
+    path=totp_secret_file(account)
+    if not path.exists() and not path.is_symlink(): return False
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        st=os.fstat(fd)
+        if st.st_uid!=account.pw_uid or stat.S_IMODE(st.st_mode)!=0o600 or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>16384:
+            raise HardeningError("Existing authenticator secret ownership/mode invalid; no overwrite")
+        lines=os.read(fd,16385).decode("ascii").splitlines()
+        if not lines or not re.fullmatch(r"[A-Z2-7]{16,128}",lines[0]) or '" TOTP_AUTH' not in lines:
+            raise HardeningError("Existing authenticator secret is not a verified TOTP enrollment")
+        # The file is only inspected, never logged/backed up or printed again.
+        return True
+    finally:
+        os.close(fd)
+
+
+def choose_totp_account(runner,label,default=None):
+    name=prompt_input(label,default=default,validate=mfa_username)
+    account=local_account(name)
+    if not account or account.pw_uid<1000 or "sudo" not in runner.capture(["id","-nG",name]).split():
+        raise HardeningError("TOTP requires a verified non-root local sudo administrator")
+    return account
+
+
+def mfa_login_check(user,port,factor):
+    print(f"  From a NEW terminal (disable connection reuse): ssh -o ControlMaster=no -o ControlPath=none -p {port} {user}@<VPS-address>")
+    print("  Verify the "+factor+" login and run sudo -v; sudo id -u. Keep original and fallback sessions open.")
+    return prompt_yes_no("Did the independent login and sudo succeed with the requested authentication?",default=False)
+
+
+def pam_totp_module_available():
+    return any(path.is_file() for root in ("/lib","/usr/lib") for path in pathlib.Path(root).glob("*/security/pam_google_authenticator.so")) or any(pathlib.Path(root,"security","pam_google_authenticator.so").is_file() for root in ("/lib","/usr/lib"))
+
+
+def verify_root_config(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_uid!=0 or path.stat().st_mode & 0o022:
+        raise HardeningError("Nonstandard/non-root-owned or writable SSH/PAM configuration")
+
+
+def setup_totp(runner,opts,info,port,notifier):
+    global _NETWORK_GUARD
+    log().section("Per-user SSH two-factor authentication (key + authenticator code)")
+    print("  Affects one existing local sudo account only; no global MFA, no SSH password login, no changes to sudo PAM.")
+    print("  Requires a second unaffected local sudo administrator, tested console and snapshot. Never share setup QR/secret or recovery codes.")
+    if not prompt_yes_no("Configure SSH TOTP for a selected local administrator?",default=False):
+        return outcome("skipped / TOTP declined","SKIPPED")
+    ssh_activation_mode(runner)
+    if not sshd_test(runner): raise HardeningError("Existing SSH syntax invalid; TOTP refused")
+    cfg,live=verified_ssh_ports(runner)
+    if str(port) not in cfg or str(port) not in live or cfg!= {str(port)}:
+        raise HardeningError("Complete and verify the single retained SSH port before TOTP")
+    verify_managed_ssh_listeners(runner,cfg,ssh_activation_mode(runner))
+    invoking=os.environ.get("SUDO_USER")
+    target=choose_totp_account(runner,"Administrator to protect with TOTP",invoking if invoking and mfa_username(invoking) and invoking!="ubuntu" else None)
+    fallback=choose_totp_account(runner,"Different unaffected recovery administrator",invoking if invoking and mfa_username(invoking) and invoking!=target.pw_name else None)
+    if target.pw_name==fallback.pw_name:
+        raise HardeningError("TOTP recovery administrator must be a different account")
+    for path in (PAM_SSHD,PAM_COMMON_AUTH,SSH_CONFIG_MAIN):
+        verify_root_config(path)
+    dropins=[]
+    for path in sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf")):
+        verify_root_config(path)
+        dropins.append(path.read_text())
+    pam,pam_existing=build_totp_pam(PAM_SSHD.read_text(),PAM_COMMON_AUTH.read_text(),target.pw_name)
+    ssh,ssh_existing=build_totp_sshd(SSH_CONFIG_MAIN.read_text(),dropins,target.pw_name)
+    if pam_existing!=ssh_existing: raise HardeningError("Partial/custom existing MFA configuration; review manually")
+    if not mfa_effective(ssh_context_values(runner,target.pw_name,port),ssh_existing) or not mfa_effective(ssh_context_values(runner,fallback.pw_name,port),False):
+        raise HardeningError("Effective key-only/MFA policy or provider-managed keys conflict; no configuration changed")
+    if not mfa_login_check(fallback.pw_name,port,"unaffected recovery key"):
+        return outcome("skipped / alternate access not verified","SKIPPED")
+    if not mfa_login_check(target.pw_name,port,"existing key plus code" if ssh_existing else "existing SSH key"):
+        return outcome("skipped / selected administrator access not verified","SKIPPED")
+    if not runner.exists("google-authenticator"):
+        runner.run(["apt-get","update","-qq"],check=False)
+        runner.run(["apt-get","install","-y","-qq","-o","Dpkg::Options::=--force-confold","libpam-google-authenticator","libqrencode4"])
+    if not runner.exists("google-authenticator") or not runner.exists("runuser"):
+        raise HardeningError("Authenticator enrollment tool unavailable")
+    if not pam_totp_module_available():
+        raise HardeningError("Installed PAM authenticator module not observed")
+    clock=runner.capture(["timedatectl","show","-p","NTPSynchronized","--value"])
+    if clock!="yes":
+        print("  [REVIEW] System time synchronization not confirmed. Check VPS and phone time before enrollment.")
+        if not prompt_yes_no("Is the VPS time accurate and phone set to automatic time?",default=False):
+            return outcome("skipped / time not verified","SKIPPED")
+    if not validate_totp_secret(target):
+        if ssh_existing: raise HardeningError("Existing MFA secret missing; use recovery console")
+        print("  A private QR/secret and emergency codes will be displayed locally. Do not capture this terminal or send them to anyone.")
+        print("  Scan the QR or enter the secret manually in your authenticator app. Never open a web QR-generation URL.")
+        if not prompt_yes_no("Enroll the selected local account now?",default=False):
+            return outcome("skipped / enrollment declined","SKIPPED")
+        runner.run(["runuser","-u",target.pw_name,"--","google-authenticator","-t","-d","-r","3","-R","30","-w","3","-Q","ansi","-e","5"],capture=False,timeout=300)
+        if not validate_totp_secret(target): raise HardeningError("Enrollment file not created/verified")
+    else:
+        print("  Existing valid user-owned TOTP secret retained; not regenerated or displayed.")
+    if ssh_existing:
+        return outcome("existing per-user TOTP verified by fresh key/code login","PRESERVED",evidence("MFA policy","Effective key plus PAM keyboard-interactive; target enrollment file present"),evidence("Independent MFA and recovery logins","Operator confirmed","OPERATOR"))
+    print("  Next: enforce key + authenticator code only for the selected account. Enrollment remains even if activation is rolled back.")
+    if not prompt_yes_no("Activate scoped MFA under the independent 10-minute recovery timer?",default=False):
+        return outcome("enrollment prepared / MFA not activated","REVIEW",evidence("Enrollment","User-owned secret validated; SSH enforcement not changed","REVIEW"))
+    bm=backup()
+    bm.backup_file(PAM_SSHD)
+    guard=NetworkGuard(runner,bm,auth_only=True)
+    try:
+        guard.arm()
+    except BaseException:
+        runner.run(["systemctl","stop",guard.unit+".timer"],check=False)
+        raise
+    try:
+        _NETWORK_GUARD=guard
+        ssh_marker("ssh-config.changed")
+        atomic_write(PAM_SSHD,pam)
+        atomic_write(SSH_CONFIG_MAIN,ssh)
+        if not sshd_test(runner):
+            raise HardeningError("SSH MFA syntax invalid")
+        if not mfa_effective(ssh_context_values(runner,target.pw_name,port),True) or not mfa_effective(ssh_context_values(runner,fallback.pw_name,port),False):
+            raise HardeningError("MFA effective settings or fallback policy mismatch")
+        activate_ssh_configuration(runner,cfg,listener_change=False)
+        print("  Test ONCE from a new terminal (key offered, but no OTP allowed):")
+        print(f"    ssh -o ControlMaster=no -o ControlPath=none -o PreferredAuthentications=publickey -o KbdInteractiveAuthentication=no -p {port} {target.pw_name}@<VPS-address>")
+        print("  It must reject key-only access; do not repeatedly fail (Fail2ban may ban you).")
+        if not prompt_yes_no("Was the valid-key-only login refused because a second factor was required?",default=False):
+            raise HardeningError("Key-only bypass not ruled out")
+        if not mfa_login_check(target.pw_name,port,"SSH key PLUS fresh authenticator code"):
+            raise HardeningError("MFA login not independently verified")
+        if not mfa_login_check(fallback.pw_name,port,"unaffected recovery key"):
+            raise HardeningError("Recovery administrator no longer verified")
+        guard.confirm()
+    except BaseException:
+        _NETWORK_GUARD=None
+        if not guard.recover():
+            # Generic rollback must not later overwrite independently restored state.
+            bm.commit()
+            log().err_ui(f"MFA recovery incomplete; use provider console and {guard.path}")
+            raise
+        bm.commit()
+        raise
+    finally:
+        _NETWORK_GUARD=None
+    return outcome("per-user SSH key + TOTP enforced; independent recovery access verified","VERIFIED",
+        evidence("Enrollment","Owner-only TOTP file verified; existing secret retained if present"),
+        evidence("Effective SSH MFA","Selected account requires SSH public key and PAM keyboard-interactive; fallback retains key-only policy"),
+        evidence("Negative key-only test","Operator confirmed key alone refused","OPERATOR"),
+        evidence("Independent MFA and fallback logins","Operator confirmed successful key plus OTP and unaffected recovery login with sudo","OPERATOR"))
+
+
 def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                port: str, notifier: TelegramNotifier) -> Any:
     simple = {
@@ -5533,7 +5947,9 @@ def run_module(name: str, runner: CommandRunner, opts: RunOptions, info: SystemI
         return simple[name](runner, opts, info, notifier)
     elif name in with_port:
         return with_port[name](runner, opts, info, port, notifier)
-    elif name in ("totp", "fwknop"):
+    elif name=="totp":
+        return setup_totp(runner,opts,info,port,notifier)
+    elif name=="fwknop":
         # Legacy global PAM mutation is not safe for multi-user/cloud-managed
         # identities. Keep implementation for lab review, not automatic apply.
         log().warn_ui(f"{name}: access-restricting automation disabled until per-user VM tests are completed.")
@@ -5555,6 +5971,13 @@ def save_run_state(report: dict) -> None:
         history=runs/(stamp+"-"+uuid.uuid4().hex[:10]+".json")
         atomic_write(history,payload,0o600)
         log().info_ui(f"Run evidence: {history}")
+
+def optional_failure_can_continue(name,exc,rollback_errors):
+    # Never continue access-control/network failures, cancellation, unknown
+    # exceptions, package transactions or incomplete rollback.
+    return (name in {"rootkit","lynis","aide","secrets"} and isinstance(exc,HardeningError)
+            and not rollback_errors and not re.search(r"(?i)\b(?:apt-get|dpkg)\b",str(exc)))
+
 
 def main(argv: Sequence[str]) -> int:
     global GLOBAL_LOG, BACKUP, _DRY_RUN, _ASSUME_YES
@@ -5660,13 +6083,16 @@ def main(argv: Sequence[str]) -> int:
                     item["backup"]=str(bm.session_dir)
                     results.append(item)
                     show_module_result(item)
-                except BaseException:
+                except BaseException as exc:
                     bm.rollback()
                     item={"module":name,"status":"failed / rollback incomplete" if bm.rollback_errors else "failed / rollback attempted",
                           "state":"FAILED","verification":[],"seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)}
                     results.append(item)
                     show_module_result(item)
-                    raise
+                    if optional_failure_can_continue(name,exc,bm.rollback_errors):
+                        log().warn_ui(f"{name}: optional local tool failed; configuration rollback reported no errors. Continuing unrelated modules; packages may remain installed.")
+                    else:
+                        raise
                 finally:
                     BACKUP = None
             report["ssh_port"] = port
@@ -5680,7 +6106,10 @@ def main(argv: Sequence[str]) -> int:
             emit_report(report, opts)
             print(f"  Selected modules processed: {len(results)}/{len(chosen)} (see verified, preserved, manual, skipped and review totals; not all were applied).")
             if code == EXIT_FINDINGS:
-                print("  Run completed with review findings. REVIEW is not a crash; check the listed controls before claiming hardening is complete.")
+                if any(r.get("state")=="FAILED" for r in results):
+                    print("  Run processed selections with FAILED modules; inspect evidence and retry only those controls.")
+                else:
+                    print("  Run completed with review findings. REVIEW is not a crash; check the listed controls before claiming hardening is complete.")
             print_cloud_guidance(info, [(f"tcp/{port}", "SSH")])
         except KeyboardInterrupt:
             log().warn_ui("Interrupted; completed checkpoints remain committed. Inspect the console and backups.")

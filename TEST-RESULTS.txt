@@ -86,6 +86,33 @@ test_committed_recovery_does_not_execute_commands (test_hardening.RecoveryTests.
 test_recovery_restores_first_snapshot_and_is_idempotent (test_hardening.RecoveryTests.test_recovery_restores_first_snapshot_and_is_idempotent) ... ok
 test_recovery_source_compiles (test_hardening.RecoveryTests.test_recovery_source_compiles) ... ok
 test_timeout_guard_refuses_late_changes (test_hardening.RecoveryTests.test_timeout_guard_refuses_late_changes) ... ok
+test_activation_commits_only_after_confirmations (test_mfa_telegram_recovery.MFA427.test_activation_commits_only_after_confirmations) ... ok
+test_auth_only_recovery_does_not_stop_network (test_mfa_telegram_recovery.MFA427.test_auth_only_recovery_does_not_stop_network) ... ok
+test_custom_match_or_custom_include_refused (test_mfa_telegram_recovery.MFA427.test_custom_match_or_custom_include_refused) ... ok
+test_effective_settings_require_both_factors (test_mfa_telegram_recovery.MFA427.test_effective_settings_require_both_factors) ... ok
+test_existing_secret_validated_no_regeneration (test_mfa_telegram_recovery.MFA427.test_existing_secret_validated_no_regeneration) ... ok
+test_key_only_bypass_triggers_recovery (test_mfa_telegram_recovery.MFA427.test_key_only_bypass_triggers_recovery) ... ok
+test_other_managed_account_is_not_replaced (test_mfa_telegram_recovery.MFA427.test_other_managed_account_is_not_replaced) ... ok
+test_pam_custom_auth_and_other_mfa_refused (test_mfa_telegram_recovery.MFA427.test_pam_custom_auth_and_other_mfa_refused) ... ok
+test_scoped_pam_preserves_standard_stack_and_no_nullok (test_mfa_telegram_recovery.MFA427.test_scoped_pam_preserves_standard_stack_and_no_nullok) ... ok
+test_scoped_ssh_match_at_eof_no_password (test_mfa_telegram_recovery.MFA427.test_scoped_ssh_match_at_eof_no_password) ... ok
+test_continue_only_after_safe_optional_failure (test_mfa_telegram_recovery.Scanner427.test_continue_only_after_safe_optional_failure) ... ok
+test_rkhunter_invalid_config_does_not_install_schedule (test_mfa_telegram_recovery.Scanner427.test_rkhunter_invalid_config_does_not_install_schedule) ... ok
+test_api_ok_false_even_with_http_200 (test_mfa_telegram_recovery.Telegram427.test_api_ok_false_even_with_http_200) ... ok
+test_api_success_but_no_message_observed_does_not_save (test_mfa_telegram_recovery.Telegram427.test_api_success_but_no_message_observed_does_not_save) ... ok
+test_existing_webhook_refused_without_polling (test_mfa_telegram_recovery.Telegram427.test_existing_webhook_refused_without_polling) ... ok
+test_format_retries_only_plain_text (test_mfa_telegram_recovery.Telegram427.test_format_retries_only_plain_text) ... ok
+test_group_notifications_do_not_deploy_interactive_service (test_mfa_telegram_recovery.Telegram427.test_group_notifications_do_not_deploy_interactive_service) ... ok
+test_http_error_classified_and_redacted (test_mfa_telegram_recovery.Telegram427.test_http_error_classified_and_redacted) ... ok
+test_insecure_credential_path_is_not_overwritten (test_mfa_telegram_recovery.Telegram427.test_insecure_credential_path_is_not_overwritten) ... ok
+test_nonbot_getme_rejected (test_mfa_telegram_recovery.Telegram427.test_nonbot_getme_rejected) ... ok
+test_pairing_no_webhook_modification_or_offset_ack (test_mfa_telegram_recovery.Telegram427.test_pairing_no_webhook_modification_or_offset_ack) ... ok
+test_private_pairing_matches_exact_challenge_and_sender (test_mfa_telegram_recovery.Telegram427.test_private_pairing_matches_exact_challenge_and_sender) ... ok
+test_readonly_bot_source_compiles (test_mfa_telegram_recovery.Telegram427.test_readonly_bot_source_compiles) ... ok
+test_token_ok_does_not_imply_chat_reachable (test_mfa_telegram_recovery.Telegram427.test_token_ok_does_not_imply_chat_reachable) ... ok
+test_webhook_prevents_bot_deployment_not_notifications (test_mfa_telegram_recovery.Telegram427.test_webhook_prevents_bot_deployment_not_notifications) ... ok
+test_wrong_chat_result_never_accepted (test_mfa_telegram_recovery.Telegram427.test_wrong_chat_result_never_accepted) ... ok
+test_wrong_chat_then_pair_and_save_without_reentering_token (test_mfa_telegram_recovery.Telegram427.test_wrong_chat_then_pair_and_save_without_reentering_token) ... ok
 test_cancel_does_not_save_or_abort_module (test_network_ux.CredentialUX.test_cancel_does_not_save_or_abort_module) ... ok
 test_format_failures_bounded_then_skip (test_network_ux.CredentialUX.test_format_failures_bounded_then_skip) ... ok
 test_masked_bracketed_paste_in_real_pty (test_network_ux.CredentialUX.test_masked_bracketed_paste_in_real_pty) ... ok
@@ -158,8 +185,6 @@ test_immediate_and_saved_results_print_check_details (test_verification.Verifica
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
 
 ----------------------------------------------------------------------
-Ran 158 tests in 1.101s
+Ran 185 tests in 1.150s
 
 OK
-
-Additional local checks: Python compilation; Python 3.8 grammar parsing; version; OCI read-only network plan and audit JSON validated. SSH activation/recovery simulations do not access live systemd or modify actual firewall/service state. Actual Ubuntu socket/service restart, OCI ingress, recovery fault injection and reboot validation remain pending.

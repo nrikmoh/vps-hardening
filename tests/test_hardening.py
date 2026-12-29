@@ -152,7 +152,7 @@ class GuidedMenuTests(Base):
 
     def test_every_module_has_beginner_explanation(self):
         self.assertEqual(set(h.BEGINNER_MODULES), set(h.MODULES))
-        self.assertEqual(h.GUIDANCE_ONLY, {"livepatch", "fwknop", "totp", "remote-syslog", "geoip", "legacy-review"})
+        self.assertEqual(h.GUIDANCE_ONLY, {"livepatch", "fwknop", "remote-syslog", "geoip", "legacy-review"})
 
     def test_enter_defaults_to_balanced_without_experimental_modules(self):
         opts=h.RunOptions()

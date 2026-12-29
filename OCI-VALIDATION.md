@@ -26,3 +26,7 @@ No external cloud firewall or IAM policy was automatically validated. User shoul
 ## Reported v4.2.5 incident — supersedes earlier successes for migration
 
 The user reported a fresh OCI Ubuntu 24.04.5 x86_64 port migration failing prior to independent login. Recovery returned two generic systemctl errors; the original TCP/22 listener remained but the systemd socket was failed, service inactive, and /run/sshd missing. External TCP/22 and the new port both tested reachable, but the new listener was not visible locally. Remote SSH authentication was not established by those checks. v4.2.6 is intended to prevent this workflow and improve recovery diagnostics, but no live acceptance of the correction has been performed.
+
+## Reported v4.2.6 OCI trial — sanitized evidence
+
+Ubuntu 24.04.5 x86_64: operator confirmed fresh login on TCP/29872, old TCP/22 absent locally, old-port host denies and IPv4/IPv6 persistence verified, network checkpoint committed. The external port test was not performed during this run; boot persistence was not tested by reboot. Personal administrator, several baseline controls and auditd verified in the supplied report. Totals: VERIFIED=8, PRESERVED=1, REVIEW=6, MANUAL=2, FAILED=2, NOT_RUN=3. Telegram getMe passed; sendMessage returned HTTP 400, exact error not retained. TOTP guidance-only (no implementation), rkhunter config-check exit 1, leaving Lynis/secrets/AIDE not run. v4.2.7 is the corrective candidate, not yet live-tested.
