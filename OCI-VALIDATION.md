@@ -34,3 +34,7 @@ Ubuntu 24.04.5 x86_64: operator confirmed fresh login on TCP/29872, old TCP/22 a
 ## Reported v4.2.7 TOTP enrollment incident
 
 OCI Ubuntu 24.04.5: authenticator CLI accepted saving the enrollment; the exact-0600 pre-activation metadata check rejected it. No SSH MFA activation was confirmed. Mode 0400 is a legitimate upstream result, but the user's exact stat output remains pending. v4.2.8 accepts both secure modes and adds staged exclusive SSH access and Ubuntu retirement after verified MFA/console/reboot. New live acceptance is pending.
+
+## Reported v4.2.8 TOTP credential failure
+
+OCI Ubuntu 24.04.5: correct personal administrator key reached partial publickey authentication and the correct authenticator code was accepted twice. The server then terminated each login with fatal PAM credential establishment permission denial. No successful MFA shell or sudo was observed. Fail2ban showed no bans; NTP was synchronized. SSH service later reloaded, but successful post-rollback access is not established by reload alone. v4.2.9 corrects the credential dispatch and preflights it before activation. Actual positive shell, negative key-only, recovery and reboot tests remain required.

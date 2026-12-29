@@ -1,3 +1,17 @@
+# v4.2.9 targeted PAM credential regression
+
+Reported OCI v4.2.8: SSH key was partially accepted, Google Authenticator accepted the code, PAM keyboard-interactive succeeded, then sshd reported fatal pam_setcred permission denied; time synchronized and no ban observed. The test is a post-authentication credential-establishment failure, not a bad secret. Source: Linux-PAM pam_succeed_if returns PAM_IGNORE in setcred; OpenSSH can use a separate handle from authentication. The new explicit ignore mapping continues the credential phase without bypassing the OTP during authentication.
+
+Local: 216 tests run, 215 passed, one skipped. Real Linux-PAM dispatch tests use a temporary service, real pam_succeed_if and synthetic OTP/fallback return statuses. The restricted local kernel audit path returned PAM_SYSTEM_ERR even for pam_permit; the tests emulate unavailable kernel audit via a test-only audit_open fixture. Production does not use this fixture. The actual Google Authenticator module was not installed locally; CI must install it and require the native credential test. No live SSH configuration was changed.
+
+Acceptance on existing recoverable OCI snapshot:
+1. Verify the original recovery account and the personal account can open fresh key-only sessions after the v4.2.8 rollback. If old managed PAM block remains, restore verified original checkpoint via console before retry.
+2. Run only TOTP. Confirm the isolated native credential probe for both accounts; retain existing valid enrollment. Never print the secret.
+3. With the same explicit known-good key, key-only login must show partial authentication then refusal because keyboard-interactive is required. Fresh key plus new code must open a shell; verify whoami and sudo id -u returns 0. Test the recovery account independently before committing.
+4. Review SSH logs for accepted keyboard-interactive AND opened session, no new fatal pam_setcred. Deliberately test rollback in a separate disposable snapshot. Reboot and rerun MFA verification before stable. Only then proceed to staged sole-admin acceptance below.
+
+---
+
 # v4.2.8 acceptance gates — TOTP and sole administrator
 
 Reported OCI v4.2.7 incident: the authenticator enrollment prompt accepted the file update, then the old exact-0600 validator rejected metadata before SSH/PAM activation. Upstream authenticator PAM writes mode 0400; the exact file metadata on this VPS has not been reported. v4.2.8 accepts both 0400 and 0600. 206 isolated regression tests passed (21 new); no live SSH/PAM, account deletion, or provider console changes were performed.

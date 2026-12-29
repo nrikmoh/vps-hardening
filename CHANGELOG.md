@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.2.9 — Correct PAM credential establishment
+
+- OCI v4.2.8 logs confirmed the valid SSH key and authenticator code, then fatal PAM setcred permission denial. Explicitly map PAM_IGNORE to ignore in the conditional module; do not skip the authenticator. Preserve fail-closed OTP behavior and the recovery account's normal authentication path.
+- Before writing live PAM or SSH configuration, use a separate process with a temporary private PAM service and actual installed modules to test cold pam_setcred for both administrators. Refuse unavailable or failing preflight. Linux-PAM with pam_start_confdir is required for automatic activation.
+- Require the same verified private key during the negative key-only test and actual shell plus sudo for success. Reuse the securely owned enrolled TOTP secret. Older active managed blocks must first be restored using the verified recovery baseline. No changes to port/firewall or account retirement behavior.
+- 216 tests run locally: 215 passed and one actual Google Authenticator module test skipped (package absent locally, required in CI). Old and fixed PAM control flows reproduced using native Linux-PAM and synthetic auth results; local container's blocked audit path uses a test-only audit_open fixture. No production audit bypass. Full OCI/SSH session acceptance is still required.
+
 ## v4.2.8 — TOTP enrollment correction and sole-admin finalization
 
 - Accept both secure 0400 and 0600 Google Authenticator enrollment file modes. Check protected home, owner, regular file, one link, size and TOTP content without printing it; refuse links and permissive modes without alteration. Reuse valid enrollment. Preserve blank lines in PAM generation and support verification after the fallback user has been retired.

@@ -64,7 +64,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.8"
+SCRIPT_VERSION = "4.2.9"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -5753,8 +5753,13 @@ def totp_pam_block(user):
     # Target's OTP success terminates auth successfully; all other OTP states
     # fail closed. No nullok, no owner/permission relaxation, no password bypass
     # for other users. SSH still requires publickey first via Match User.
+    # OpenSSH may establish credentials on a fresh PAM handle without the
+    # auth result cache. pam_succeed_if's setcred returns PAM_IGNORE, not an
+    # authentication error; permit it to proceed to the authenticator's
+    # successful NO-OP setcred hook. Critically, IGNORE does NOT skip OTP in
+    # the authentication phase. Unknown/failed OTP still dies closed.
     return (f"{TOTP_START}\n"
-            f"auth [success=1 auth_err=ignore default=die] pam_succeed_if.so quiet user != {user}\n"
+            f"auth [success=1 auth_err=ignore ignore=ignore default=die] pam_succeed_if.so quiet user != {user}\n"
             "auth [success=done default=die] pam_google_authenticator.so noskewadj\n"
             f"{TOTP_END}\n")
 
@@ -5783,6 +5788,9 @@ def pam_auth_lines(text):
 
 def build_totp_pam(original,common_auth,user):
     block=totp_pam_block(user)
+    legacy=block.replace("auth_err=ignore ignore=ignore default=die","auth_err=ignore default=die")
+    if legacy in original:
+        raise HardeningError("Legacy v4.2.7/4.2.8 PAM policy is still active; verify original recovery checkpoint via console before reactivating MFA with this version")
     base,existing=without_managed_totp(original,block)
     lines=pam_auth_lines(base)
     includes=[line for line in lines if line.startswith("@include ")]
@@ -5908,7 +5916,9 @@ def choose_totp_account(runner,label,default=None):
 
 
 def mfa_login_check(user,port,factor):
-    print(f"  From a NEW terminal (disable connection reuse): ssh -o ControlMaster=no -o ControlPath=none -p {port} {user}@<VPS-address>")
+    print("  From a NEW terminal, use the SAME previously verified private key (replace both placeholders).")
+    print(f'    ssh -v -o ControlMaster=no -o ControlPath=none -o IdentitiesOnly=yes -i "<existing-private-key>" -o PreferredAuthentications=publickey,keyboard-interactive -p {port} {user}@<VPS-address>')
+    print("  For MFA, look for partial publickey success, enter the fresh code, and verify the shell really opens.")
     print("  If an authenticator code was just used, wait for the next fresh code before connecting.")
     print("  Verify the "+factor+" login and run: whoami; sudo -k; sudo -v; sudo id -u")
     print("  Confirm the correct user and sudo id 0. Keep your active working session and recovery console open.")
@@ -6088,6 +6098,71 @@ def finalize_single_admin(runner,opts,info,port):
                    evidence("Recovery","Independent personal console and snapshot confirmed before commit","OPERATOR"))
 
 
+# Read-only-to-host PAM dispatch probe for the exact generated auth stack.
+# It deliberately performs cold pam_setcred on a separate process/handle:
+# never pam_authenticate, never the operator's OTP or real SSH PAM service.
+PAM_CREDENTIAL_PROBE_SOURCE = r"""
+import ctypes as c
+import os
+import sys
+
+PAM_ESTABLISH_CRED=2
+PAM_CONV_ERR=19
+CALLBACK=c.CFUNCTYPE(c.c_int,c.c_int,c.c_void_p,c.c_void_p,c.c_void_p)
+@CALLBACK
+def deny_conversation(count,messages,response,appdata):
+    return PAM_CONV_ERR
+class Conv(c.Structure):
+    _fields_=[("conv",CALLBACK),("appdata_ptr",c.c_void_p)]
+try:
+    lib=c.CDLL("libpam.so.0")
+    start=lib.pam_start_confdir
+except (OSError,AttributeError):
+    print("PAM_PROBE_UNAVAILABLE")
+    sys.exit(2)
+start.argtypes=[c.c_char_p,c.c_char_p,c.POINTER(Conv),c.c_char_p,c.POINTER(c.c_void_p)]
+start.restype=c.c_int
+lib.pam_setcred.argtypes=[c.c_void_p,c.c_int]
+lib.pam_setcred.restype=c.c_int
+lib.pam_end.argtypes=[c.c_void_p,c.c_int]
+lib.pam_end.restype=c.c_int
+handle=c.c_void_p()
+conv=Conv(deny_conversation,None)
+rc=start(b"vps-hardening-credential-probe",os.fsencode(sys.argv[2]),c.byref(conv),os.fsencode(sys.argv[1]),c.byref(handle))
+if rc!=0 or not handle:
+    print("PAM_START_FAILED:"+str(rc))
+    sys.exit(1)
+rc=lib.pam_setcred(handle,PAM_ESTABLISH_CRED)
+end=lib.pam_end(handle,rc)
+if rc!=0 or end!=0:
+    print("PAM_SETCRED_FAILED:"+str(rc)+":"+str(end))
+    sys.exit(1)
+print("PAM_SETCRED_OK")
+"""
+
+
+def verify_pam_credential_establishment(runner,user,accounts):
+    # Same candidate authentication rules, expanded from the validated standard
+    # common-auth include. Private alternate service, no host PAM edits.
+    verify_root_config(PAM_COMMON_AUTH)
+    content=totp_pam_block(user)+PAM_COMMON_AUTH.read_text()
+    with tempfile.TemporaryDirectory(prefix="vps-hardening-pam-probe-") as td:
+        service=pathlib.Path(td)/"vps-hardening-credential-probe"
+        service.write_text(content)
+        service.chmod(0o600)
+        for account in accounts:
+            result=runner.run(["/usr/bin/python3","-I","-c",PAM_CREDENTIAL_PROBE_SOURCE,td,account],
+                              check=False,timeout=20)
+            marker=result.stdout.strip()
+            if result.ok and marker=="PAM_SETCRED_OK":
+                continue
+            if marker=="PAM_PROBE_UNAVAILABLE":
+                raise HardeningError("Isolated pam_start_confdir/pam_setcred preflight unavailable; refusing untested automatic TOTP activation on this platform")
+            safe=re.fullmatch(r"PAM_(?:START|SETCRED)_FAILED:[0-9]+(?::[0-9]+)?",marker)
+            raise HardeningError("PAM credential preflight failed before configuration changes"+(" ("+marker+")" if safe else ""))
+    log().ok("Isolated cold PAM credential establishment verified for selected and recovery account(s); no real login or OTP used.")
+
+
 def setup_totp(runner,opts,info,port,notifier):
     global _NETWORK_GUARD
     log().section("Per-user SSH two-factor authentication (key + authenticator code)")
@@ -6131,6 +6206,7 @@ def setup_totp(runner,opts,info,port,notifier):
         raise HardeningError("Authenticator enrollment tool unavailable")
     if not pam_totp_module_available():
         raise HardeningError("Installed PAM authenticator module not observed")
+    verify_pam_credential_establishment(runner,target.pw_name,[target.pw_name,fallback.pw_name])
     clock=runner.capture(["timedatectl","show","-p","NTPSynchronized","--value"])
     if clock!="yes":
         print("  [REVIEW] System time synchronization not confirmed. Check VPS and phone time before enrollment.")
@@ -6170,7 +6246,8 @@ def setup_totp(runner,opts,info,port,notifier):
             raise HardeningError("MFA effective settings or fallback policy mismatch")
         activate_ssh_configuration(runner,cfg,listener_change=False)
         print("  Test ONCE from a new terminal (key offered, but no OTP allowed):")
-        print(f"    ssh -o ControlMaster=no -o ControlPath=none -o PreferredAuthentications=publickey -o KbdInteractiveAuthentication=no -p {port} {target.pw_name}@<VPS-address>")
+        print(f'    ssh -v -o ControlMaster=no -o ControlPath=none -o IdentitiesOnly=yes -i "<existing-private-key>" -o PreferredAuthentications=publickey -o KbdInteractiveAuthentication=no -p {port} {target.pw_name}@<VPS-address>')
+        print("  Use the same verified private key. Require debug partial authentication success and denial because keyboard-interactive remains required, not a rejected/unrecognized key.")
         print("  It must reject key-only access; do not repeatedly fail (Fail2ban may ban you).")
         if not prompt_yes_no("Was the valid-key-only login refused because a second factor was required?",default=False):
             raise HardeningError("Key-only bypass not ruled out")
@@ -6193,6 +6270,7 @@ def setup_totp(runner,opts,info,port,notifier):
     print("  To retire the default admin: connect as the selected MFA administrator, test serial-console password/sudo, then run --modules personalize and choose 4. Expiry and deletion remain separate.")
     return outcome("per-user SSH key + TOTP enforced; independent recovery access verified","VERIFIED",
         evidence("Enrollment","Owner-only TOTP file verified; existing secret retained if present"),
+        evidence("PAM credential preflight","Isolated fresh-handle setcred succeeded for both selected and recovery accounts; no OTP used"),
         evidence("Effective SSH MFA","Selected account requires SSH public key and PAM keyboard-interactive; fallback retains key-only policy"),
         evidence("Negative key-only test","Operator confirmed key alone refused","OPERATOR"),
         evidence("Independent MFA and fallback logins","Operator confirmed successful key plus OTP and unaffected recovery login with sudo","OPERATOR"))

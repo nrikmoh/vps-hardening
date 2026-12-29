@@ -92,8 +92,11 @@ test_custom_match_or_custom_include_refused (test_mfa_telegram_recovery.MFA427.t
 test_effective_settings_require_both_factors (test_mfa_telegram_recovery.MFA427.test_effective_settings_require_both_factors) ... ok
 test_existing_secret_validated_no_regeneration (test_mfa_telegram_recovery.MFA427.test_existing_secret_validated_no_regeneration) ... ok
 test_key_only_bypass_triggers_recovery (test_mfa_telegram_recovery.MFA427.test_key_only_bypass_triggers_recovery) ... ok
+test_old_pam_block_requires_recovered_baseline (test_mfa_telegram_recovery.MFA427.test_old_pam_block_requires_recovered_baseline) ... ok
 test_other_managed_account_is_not_replaced (test_mfa_telegram_recovery.MFA427.test_other_managed_account_is_not_replaced) ... ok
 test_pam_custom_auth_and_other_mfa_refused (test_mfa_telegram_recovery.MFA427.test_pam_custom_auth_and_other_mfa_refused) ... ok
+test_pam_probe_failed_closed (test_mfa_telegram_recovery.MFA427.test_pam_probe_failed_closed) ... ok
+test_pam_probe_validates_both_accounts_without_writing_system_policy (test_mfa_telegram_recovery.MFA427.test_pam_probe_validates_both_accounts_without_writing_system_policy) ... ok
 test_scoped_pam_preserves_standard_stack_and_no_nullok (test_mfa_telegram_recovery.MFA427.test_scoped_pam_preserves_standard_stack_and_no_nullok) ... ok
 test_scoped_ssh_match_at_eof_no_password (test_mfa_telegram_recovery.MFA427.test_scoped_ssh_match_at_eof_no_password) ... ok
 test_continue_only_after_safe_optional_failure (test_mfa_telegram_recovery.Scanner427.test_continue_only_after_safe_optional_failure) ... ok
@@ -138,6 +141,13 @@ test_ufw_missing_ipv6_is_explicit_review (test_network_ux.NetworkUX.test_ufw_mis
 test_ufw_precedence_failure_is_not_success (test_network_ux.NetworkUX.test_ufw_precedence_failure_is_not_success) ... ok
 test_unknown_listener_retained (test_network_ux.NetworkUX.test_unknown_listener_retained) ... ok
 test_unresolved_listener_never_claimed_closed (test_network_ux.NetworkUX.test_unresolved_listener_never_claimed_closed) ... ok
+test_bad_or_ignored_otp_fails_even_if_password_stack_would_succeed (test_pam_credentials.NativePamDispatch.test_bad_or_ignored_otp_fails_even_if_password_stack_would_succeed) ... ok
+test_corrected_cold_setcred_fallback (test_pam_credentials.NativePamDispatch.test_corrected_cold_setcred_fallback) ... ok
+test_corrected_cold_setcred_target (test_pam_credentials.NativePamDispatch.test_corrected_cold_setcred_target) ... ok
+test_old_policy_reproduces_cold_setcred_failure (test_pam_credentials.NativePamDispatch.test_old_policy_reproduces_cold_setcred_failure) ... ok
+test_other_user_continues_original_auth (test_pam_credentials.NativePamDispatch.test_other_user_continues_original_auth) ... ok
+test_real_authenticator_module_cold_setcred (test_pam_credentials.NativePamDispatch.test_real_authenticator_module_cold_setcred) ... skipped 'real Google Authenticator PAM module not installed locally; required in CI'
+test_valid_otp_auth_succeeds_even_if_password_stack_fails (test_pam_credentials.NativePamDispatch.test_valid_otp_auth_succeeds_even_if_password_stack_fails) ... ok
 test_authenticator_0400_and_0600_preserved_and_reused (test_sole_admin.Enrollment428.test_authenticator_0400_and_0600_preserved_and_reused) ... ok
 test_blank_lines_around_pam_include_preserved (test_sole_admin.Enrollment428.test_blank_lines_around_pam_include_preserved) ... ok
 test_group_writable_home_refused (test_sole_admin.Enrollment428.test_group_writable_home_refused) ... ok
@@ -206,6 +216,7 @@ test_immediate_and_saved_results_print_check_details (test_verification.Verifica
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
 
 ----------------------------------------------------------------------
-Ran 206 tests in 1.273s
+Ran 216 tests in 1.558s
 
-OK
+OK (skipped=1)
+Native PAM tests: kernel audit unavailable; test-only audit_open fixture active.
