@@ -1,10 +1,10 @@
-# VPS Hardening v4.3.0
+# VPS Hardening v4.3.1
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.3.0 monitoring and guided access candidate. The user-reported OCI v4.2.9 trial confirmed fresh SSH key + TOTP login, retained recovery access, and successful Telegram test delivery. Default-account retirement, new authenticator rotation and daily timer/service behavior require live acceptance. 249 tests ran locally (247 passed, 2 environment-dependent skips required in CI). Rootkit/secrets failures reported in the latest OCI trial remain open; no compliance or full multi-cloud qualification is claimed.
+> **Release status:** v4.3.1 stabilization candidate. v4.3.0 user-reported OCI acceptance included successful personal SSH key + TOTP, reboot, staged removal of the Ubuntu account, no failed systemd units, successful manual health service execution and a 24/29 read-only audit. v4.3.1 has 266 local regression tests (264 passed, two environment-dependent skips required in CI). The new one-run removal, default-owned MFA transfer and formatted daily Telegram report still need live acceptance. No compliance or full multi-cloud qualification is claimed.
 
 ## Quick start — beginners
 
@@ -25,28 +25,24 @@ Select **1 (Full interactive hardening)** to review every available feature in a
 
 The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
 
-## v4.3.0: Finish access security and enable monitoring
+## v4.3.1: Simplified access retirement and smarter daily monitoring
 
-The download/entrypoint stays named `v4.2-harden.py` for compatibility; `--version` prints 4.3.0. No full hardening reinstall is needed for existing v4.2.9 hosts.
+The entrypoint stays named `v4.2-harden.py`; `--version` prints 4.3.1. Do not reinstall every module on an already hardened VPS.
 
-### Account retirement (Ubuntu only)
+### Retire the default Ubuntu account in one guided run
 
-After verified key + TOTP, a dashboard task reminds you that the default user may retain key-only SSH until you finish retirement. For an already enrolled server the task also appears at startup. Only the existing **local Ubuntu account** is handled; other distro/provider default usernames are never guessed or removed.
+Log in directly as your new personal sudo administrator. Close existing Ubuntu sessions, review dependencies and file ownership, and independently test the personal account's provider serial-console password + sudo, SSH access and recoverable snapshot. Then run menu **13** or:
 
-1. Keep the old recovery login until MFA is verified and enrollment/recovery codes are private. If a seed, enrollment QR, or emergency recovery codes were exposed, replace them while a tested fallback account is available:
+```bash
+sudo python3 v4.2-harden.py --retire-default-account
+```
 
-   ```bash
-   sudo python3 v4.2-harden.py --rotate-totp
-   ```
-
-   This requires a verified managed MFA policy, a distinct working key-only sudo recovery account and existing protected enrollment. The explicit rotation uses the authenticator CLI, verifies a different owner-only seed and fresh MFA/recovery login. No SSH policy changes or backup of the exposed seed. Do not share the QR, token, seed or scratch codes. If rotation fails, retain recovery access and retry privately. Sole-admin rotation is deliberately refused by this workflow.
-2. Log in directly as the personal MFA administrator, test the provider serial console using that account's local password and sudo, verify a snapshot, download the matching release into that user's own accessible directory and run:
-
-   ```bash
-   sudo python3 v4.2-harden.py --retire-default-account
-   ```
-
-3. The wizard advances only one step per successful run: restrict new SSH logins to the personal MFA account using the existing timed auth rollback; close remaining Ubuntu sessions and expire the account; manually reboot and verify services/console/MFA; rerun to remove the expired account with typed confirmation. Home/files are retained. Do not remove accounts with running processes or provider/workload dependencies. Existing sessions are not forcibly disconnected. The wizard never reboots automatically.
+- Personal account already has exact managed SSH key + TOTP: retain its validated enrollment and verify a fresh independent login. No secret rotation, no second recovery-admin selection.
+- Only `ubuntu` has exact managed MFA: the wizard can create a separate personal enrollment (or reuse an existing valid private personal enrollment), transfer the managed PAM/SSH policy under the independent timed recovery guard and verify key-only denial plus fresh personal login before committing exclusive access. The retiring account's seed is never copied. Custom or ambiguous MFA policies are not migrated automatically.
+- No supported MFA policy: pause with REVIEW; enroll MFA or reconcile custom policy before retirement.
+- Confirm `REMOVE ubuntu` exactly. The same invocation verifies/restricts SSH to the personal admin, expires Ubuntu and checks personal access again, then removes only the local Ubuntu account and verifies account absence. Its files/home remain; the script never forcibly terminates active processes. A failed final login test reports REVIEW and does not claim an irreversible deletion was rolled back.
+- No intermediate reboot is required by the new one-run workflow. This intentionally trades pre-deletion reboot verification for convenience, with tested personal console and snapshot required. Schedule a maintenance reboot and verify services, MFA, cloud-init and UID-owned files afterward. For maximum conservatism, use the previous staged options 4 -> 2 -> verified reboot -> 3 instead.
+- Explicit secret compromise is a separate security issue: never reuse an exposed personal secret. The `--rotate-totp` recovery workflow remains opt-in, requiring an unaffected recovery administrator; it is never invoked by the retirement wizard. For existing sole-admin compromised enrollment, use an independently reviewed console-backed recovery procedure rather than weakening MFA or recreating Ubuntu.
 
 ### Daily health report
 
@@ -65,13 +61,13 @@ sudo python3 v4.2-harden.py --health-report
 sudo python3 v4.2-harden.py --health-report --report-format json
 ```
 
-The health report covers load, uptime, RAM/swap, local disk/inodes, failed systemd units, clock and reboot markers; observed SSH/MFA and default-account policy, host firewall, kernel hardening, intrusion prevention, unattended updates, AppArmor, auditd and optional mount/VPN/container checks; bounded recent SSH/system journal event counts, jail counters, listening socket counts, cached package upgrades, dpkg consistency, managed scanner scheduling/recent events and historical module failures. Unavailable or manual observations remain UNKNOWN/REVIEW. Snapshot checks are not continuous monitoring, compliance certification, live-login or external port tests, full scanner execution, or cloud firewall/IAM inspection.
+The health report displays a color-coded status (🟢 observed OK, 🟠 attention, 🔴 critical, ⚪ information), priority actions, resource meters and organized sections with Telegram HTML bold formatting. UNKNOWN and REVIEW are orange, not green. It covers load, uptime, RAM/swap, local disk/inodes, failed systemd units, clock and reboot markers; observed SSH/MFA and default-account policy, host firewall, kernel hardening, intrusion prevention, unattended updates, AppArmor, auditd and optional mount/VPN/container checks; bounded recent SSH/system journal event counts, jail counters, listening socket counts, cached package upgrades, dpkg consistency, managed scanner scheduling/recent events and historical module failures. Unavailable or manual observations remain UNKNOWN/REVIEW. Snapshot checks are not continuous monitoring, compliance certification, live-login or external port tests, full scanner execution, or cloud firewall/IAM inspection.
 
 Only a concise report (hostname/provider, usage and aggregate findings; no raw journal entries, login names, IP addresses, keys, seeds, tokens or chat IDs in messages) is sent using the existing root-owned Telegram configuration. The Bot API must confirm the intended private chat before sending; changing token or chat pauses delivery until the new destination is confirmed through setup. Telegram bot chats are not end-to-end encrypted. A root-owned agent copy in /usr/local/lib/vps-hardening runs through a restricted fixed-command inspection service, with no inbound port. The timer is persistent across reboot and can catch up missed schedules. Lock contention retries are bounded; failed or uncertain Telegram sends are not automatically repeated. Inspect the journal and start the service again after correcting connectivity. Change time by rerunning health setup; after upgrading the main script rerun health setup to update the installed agent. Pause reports with `sudo systemctl disable --now vps-hardening-health.timer`. Initial report delivery and timer activation are checked before commit; the installed service remains a REVIEW until the operator runs/verifies it.
 
 ### Compact terminal UI
 
-`sudo python3 v4.2-harden.py` now groups HARDEN / SECURE ACCESS / MONITOR / INSPECT with direct shortcuts and a pending retirement task. The default apply screen shows progress and brief module outcomes. Use `--verbose` on an apply run or `--status` for per-check evidence. Safety prompts, cloud firewall guidance and independent login confirmations are retained.
+`sudo python3 v4.2-harden.py` now groups HARDEN / SECURE ACCESS / MONITOR / INSPECT with direct shortcuts and a pending retirement task. The default apply screen shows progress, short verified evidence and beginner-friendly explanations of each module’s intended security benefit. Non-verified outcomes are explicitly marked; saved JSON includes a purpose field. Use `--verbose` on an apply run or `--status` for per-check evidence. Safety prompts, cloud firewall guidance and independent login confirmations are retained.
 
 ## Verification-first behavior (v4.2.4)
 
@@ -120,11 +116,11 @@ sudo python3 v4.2-harden.py --modules personalize
 ```
 
 - Option 1 creates a **new local non-root sudo administrator**. If the current local sudo user has eligible plain public keys in a safely owned standard authorized_keys file, select the existing trusted key by fingerprint (no need to paste or generate one). Otherwise supply a valid **public key** (the `.pub` file, never the private key). Existing personal sudo accounts with verified eligible keys are retained without changing their keys or passwords; confirm independent login and sudo. Restricted keys, symlinked files, provider-managed identity and unknown key policy are not silently copied; review those manually. The script does not copy private keys. The script refuses to overwrite accounts or homes and checks effective key-only SSH globally and in the new user's connection context before setting the password with `passwd`. The password is for sudo and console; it does not turn on SSH password login. Review managed identities, other Match contexts and sudo policy. Independently verify the new login and password-prompted sudo in a second terminal. Original administrator remains unchanged even if creation is incomplete. Account creation is not rolled back by generic file backups.
-- After successful TOTP activation, reconnect as the personal MFA administrator. Run the standalone personalization module (see below). **Option 4** uses an independent timed auth-only rollback to allow SSH exclusively for that admin; it verifies effective AllowUsers, key+TOTP, a fresh login and sudo, and a refused new default-user login when ubuntu exists. A personal serial-console login with local password and sudo, a recoverable snapshot and an SSH-dependency review are mandatory. Any existing custom AllowUsers policy is preserved/refused rather than merged. No existing sessions or system users are forcibly terminated.
+- After successful TOTP activation, reconnect as the personal MFA administrator and choose the one-run wizard (option 5 / menu 13). If you prefer the advanced staged flow, **Option 4** uses an independent timed auth-only rollback to allow SSH exclusively for that admin; it verifies effective AllowUsers, key+TOTP, a fresh login and sudo, and a refused new default-user login when ubuntu exists. A personal serial-console login with local password and sudo, a recoverable snapshot and an SSH-dependency review are mandatory. Any existing custom AllowUsers policy is preserved/refused rather than merged. No existing sessions or system users are forcibly terminated.
 - **Option 2** expires ubuntu only after the verified exclusive SSH policy and fresh MFA login are checked. It refuses while ubuntu still has processes. Expiration retains the account/home and writes a private checkpoint with the current boot ID. An already expired account can be checkpointed; do not delete until a later boot. Verify console, backups, cloud-init, services, cron, sudoers and UID-owned files.
 - **Option 3** removes an already expired local ubuntu account only after the checkpoint matches the account IDs/expiry, a different boot ID is observed, fresh MFA and sudo and personal console recovery are confirmed, and `REMOVE ubuntu` is typed. The home/files are retained; account deletion is not reversible by the script. Review orphan numeric UID ownership and cloud-init recreation. The explicit SSH allowlist continues to deny undeclared remote users.
 
-### Finalize sole personal administrator (Ubuntu)
+### Advanced alternative: reboot-confirmed staged removal (Ubuntu)
 
 After TOTP is verified, keep a working personal MFA session and tested serial console. From the personal admin, run:
 
@@ -336,7 +332,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.3.0 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.3.1 candidate requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

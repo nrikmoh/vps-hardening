@@ -148,7 +148,7 @@ class Health430(Base):
             self.assertTrue(h.health_private_send(CFG,report(),runner)[0])
             self.assertEqual(api.call_args_list[0].args[0],"getChat")
             payload=api.call_args_list[1].args[1]
-            self.assertNotIn("parse_mode",payload)
+            self.assertEqual(payload["parse_mode"],"HTML")
             self.assertNotIn(CFG.token,payload["text"])
         with mock.patch.object(h.TelegramNotifier,"api",side_effect=[responses[0],h.TelegramAPIResult(True,{"chat":{"type":"private","id":42}})]):
             self.assertFalse(h.health_private_send(CFG,report(),runner)[0])
@@ -255,37 +255,6 @@ class Retirement430(Base):
         self.assertTrue(a.rotate_totp);self.assertEqual(a.modules,"totp")
         with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
             h.parse_args(["--retire-default-account","--modules","ssh"])
-
-    def stage(self,*,caller="personal",target="personal",exclusive=True,expiry="",reboot=False,receipt=None,old=OLD):
-        runner=mock.Mock()
-        with mock.patch.dict(os.environ,{"SUDO_USER":caller}),mock.patch.object(h,"managed_mfa_user",return_value=target),mock.patch.object(h,"local_account",side_effect={"personal":USER,"ubuntu":old}.get),mock.patch.object(h,"require_managed_totp"),mock.patch.object(h,"exclusive_admin_policy",return_value=exclusive),mock.patch.object(h,"old_account_expiry",return_value=expiry),mock.patch.object(h,"retirement_reboot_verified",return_value=reboot),mock.patch.object(h,"read_retirement_receipt",return_value=receipt):
-            return h.retirement_stage(runner,INFO,PORT)
-
-    def test_retirement_stage_guards(self):
-        self.assertEqual(self.stage(old=None),"done")
-        self.assertEqual(self.stage(target=None),"mfa-needed")
-        self.assertEqual(self.stage(caller="ubuntu"),"switch-user")
-        self.assertEqual(self.stage(exclusive=False),"restrict")
-        self.assertEqual(self.stage(),"expire")
-        receipt={"admin_uid":1001,"old_uid":1000,"expiry":"1"}
-        self.assertEqual(self.stage(expiry="1"),"expire")
-        self.assertEqual(self.stage(expiry="1",receipt=receipt),"reboot")
-        self.assertEqual(self.stage(expiry="1",reboot=True,receipt=receipt),"remove")
-
-    def test_wizard_never_advances_two_stages(self):
-        with mock.patch.object(h,"retirement_stage",return_value="restrict"),mock.patch.object(h,"prompt_yes_no",return_value=True),mock.patch.object(h,"finalize_single_admin",return_value=h.outcome("done","VERIFIED")) as finalize,mock.patch.object(h,"retire_ubuntu",side_effect=AssertionError("must not expire or delete in restriction step")),contextlib.redirect_stdout(io.StringIO()):
-            h.retirement_wizard(mock.Mock(),OPTS,INFO,PORT)
-            finalize.assert_called_once()
-
-    def test_wizard_blocks_retirement_if_enrollment_shared(self):
-        with mock.patch.object(h,"retirement_stage",return_value="restrict"),mock.patch.object(h,"prompt_yes_no",side_effect=[True,False]),mock.patch.object(h,"finalize_single_admin",side_effect=AssertionError("do not restrict")),contextlib.redirect_stdout(io.StringIO()) as out:
-            result=h.retirement_wizard(mock.Mock(),OPTS,INFO,PORT)
-            self.assertEqual(result.state,"SKIPPED")
-            self.assertIn("--rotate-totp",out.getvalue())
-
-    def test_wizard_reboot_requires_no_mutations(self):
-        with mock.patch.object(h,"retirement_stage",return_value="reboot"),mock.patch.object(h,"retire_ubuntu",side_effect=AssertionError("premature removal")),contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(h.retirement_wizard(mock.Mock(),OPTS,INFO,PORT).state,"REVIEW")
 
     def test_menu_maintenance_actions(self):
         for option,module,flag in (("13","personalize","retirement_wizard"),("14","health",None),("15",None,"health_report"),("16","totp","rotate_totp"),("17","personalize",None)):

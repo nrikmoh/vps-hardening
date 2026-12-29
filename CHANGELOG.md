@@ -1,5 +1,14 @@
 # Changelog
 
+## v4.3.1 — One-run retirement, smart daily report and post-implementation explanations
+
+- Preserve and verify already-enrolled personal MFA; no routine regeneration or fallback prompt. When exact managed MFA belongs to Ubuntu, transfer to a new/separately existing protected personal enrollment with timed auth rollback, negative key-only test and positive shell/sudo verification. Never copy an old seed. Custom policy refuses automation.
+- Single guided default-account removal (menu 13 / --retire-default-account): confirm personal console/snapshot, dependencies and typed intent; restrict SSH, expire, recheck MFA, remove only Ubuntu, read back local and NSS absence. Home retained, no forced logout or auto-reboot. Advanced staged option retains the pre-deletion reboot gate; one-run mode requires post-removal reboot acceptance.
+- Telegram daily brief: colored indicators, attention counts, priority actions, organized status sections, usage meters, escaped HTML and bounded line-safe chunks. Private recipient and consent pin unchanged.
+- Explain each module’s benefit and show observed evidence without labeling skipped/failed controls implemented. Clarify global SSH authentication audit labels.
+- Repair only the exact known Rkhunter WEB_CMD quoted /bin/false error when revalidation succeeds; preserve disabled web updates. Missing optional SOPS package returns SKIPPED before install/key creation.
+- Local 266 tests executed: 264 passed, two conditional skips (native systemd verify and actual PAM authenticator package). New workflow and report still require disposable OCI/Telegram live acceptance and CI.
+
 ## v4.3.0 — Guided access retirement, private daily monitoring, compact dashboard
 
 - Add prominent post-MFA and startup retirement task, dedicated staged wizard (menu 13 / --retire-default-account), retaining v4.2.9 timed sole-admin verification and expiry/reboot/deletion gates. Ubuntu-only; never guess other default accounts.
