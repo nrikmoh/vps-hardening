@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.5
+# VPS Hardening v4.2.6
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.5 release candidate. 143 local regression tests passed, including a real pseudo-terminal credential paste test. Previous releases passed GitHub Actions and were trialed on OCI. This candidate's actual firewall, OpenSSH socket repair and reboot behavior still require disposable-VM acceptance testing and new CI. It is not a compliance certification or proof of multi-cloud qualification. Cloud API rules are never modified.
+> **Release status:** v4.2.6 SSH recovery release candidate. 158 local regression tests passed. A real OCI Ubuntu 24.04.5 test of v4.2.5 reported a failed socket, inactive service and incomplete rollback after attempting migration. This revision changes the network state machine and recovery helper; the new live systemd transition is not yet qualified. Use only a disposable recoverable VM with a tested console and independent SSH session. No cloud firewall APIs are modified.
 
 ## Quick start — beginners
 
@@ -76,14 +76,14 @@ sudo python3 v4.2-harden.py --modules personalize
 
 ## SSH port retirement and firewall configuration
 
-A local TCP listener, a host firewall rule and a cloud firewall rule are distinct. A port migration must verify the old port is absent from effective OpenSSH configuration and local sockets and the new port is configured/listening. For existing installations, choose **menu 9 → 1**, or:
+A local TCP listener, a host firewall rule and a cloud firewall rule are distinct. In v4.2.6, the migration first configures both old and new ports, verifies their listeners, then requires a fresh key login and sudo on the new port. Retirement is a separate explicit step. If declined, the two verified ports are retained and results remain REVIEW. A raw firewall rule without verified boot persistence prevents automatic retirement in the same run. For existing installations, choose **menu 9 → 1**, or:
 
 ```bash
 sudo python3 v4.2-harden.py --modules ssh-cleanup
 ```
 
 - Enter the previous port (default 22 or last recorded old port). The tool protects the selected working SSH port, requires explicit consent and a fresh independent login before changing anything.
-- On a recognized old OpenSSH listener, inspect the owner, remove only exact old global Port directives in standard configuration files where needed, validate OpenSSH and repair verified ssh.socket ownership under timed recovery. Never kill unrelated or unverified processes. An unresolved listener can only be blocked at the host firewall with separate consent and remains REVIEW.
+- On a recognized old OpenSSH listener, inspect the owner, remove only exact old global Port directives in standard configuration files where needed, and reload the original activation mode under timed recovery. Socket mode verifies regenerated Listen declarations before coordinated stop of the service and socket, recreates /run/sshd, validates syntax and starts the socket. It never converts socket activation to service activation automatically. Nonstandard unit states/KillMode or unmanaged listener ownership refuse application. Never kill unrelated or unverified processes. An unresolved listener can only be blocked at the host firewall with separate consent and remains REVIEW.
 - Raw OCI-style iptables: insert a narrow DROP rule for **new TCP connections** in each recoverable IP family at the beginning of INPUT. Do not flush, delete provider rules or affect established sessions deliberately. UFW: insert and verify first user deny rules per family. Earlier UFW internal paths, other nftables chains, forwarding and cloud policies are separate. Existing allow rules may remain below the deny. Not proof of all paths being closed.
 - For existing raw rules.v4/rules.v6, edit only the relevant INPUT rule, use iptables-restore --test and verify read-back plus enabled netfilter-persistent. If no verified persistence file/service, mark live-only REVIEW. Never snapshot transient Fail2ban chains into new persistence files automatically.
 - Before committing, require a second fresh login on the retained port and ask for independent TCP tests. If the new port is unreachable, choose recovery. If local listener, firewall, IPv6, persistence or external results are unresolved, report REVIEW rather than falsely claiming closure.
@@ -99,6 +99,21 @@ Test-NetConnection -ComputerName $Vps -Port 29872 -InformationLevel Quiet
 Replace 29872 with the actual retained port. Expect False for old and True for new, and open a fresh SSH login with sudo. Test every public IPv4/IPv6 address and relevant network path separately. Remove obsolete cloud-side security rules in the provider console after access verification; the script never changes cloud APIs. If an OCI NSG or security list still permits 22, remove it manually after testing. Reboot and repeat checks in a disposable lab.
 
 **Configure an existing host firewall:** menu 9 → 2 or `sudo python3 v4.2-harden.py --modules firewall`. View IPv4/IPv6 rules, add a custom TCP/UDP port or web ports 80/443 from a selected CIDR, and verify the installed rule. Adds preserve earlier protective rules (including intrusion-prevention jumps) and raw provider policies: new raw allows go before terminal unconditional deny, UFW allows are appended. An earlier rule may still block the requested service; test externally. Do not enable UFW over OCI iptables. No automatic native/custom nftables policy editing or unrestricted firewall resets. Existing broad allows are not narrowed by adding scoped permits. Public IPv4 source: 0.0.0.0/0; public IPv6 source: ::/0 (separate operation).
+
+### Recovering an unhealthy SSH service
+
+After the reported v4.2.5 rollback failure, do not rerun hardening on a VPS with failed or inactive SSH units, even if the old listening process still answers TCP. Keep the current connection and open the provider recovery console. Read-only inspection:
+
+```bash
+sudo systemctl show ssh.socket -p ActiveState -p Listen -p UnitFileState
+sudo systemctl show ssh.service -p ActiveState -p MainPID -p UnitFileState
+sudo ss -ltnp
+sudo journalctl -u ssh.socket -u ssh.service -n 50 --no-pager
+```
+
+If sshd reports a missing /run/sshd, recreating the standard root-owned runtime directory and running `sshd -t` does not itself restart listeners: `sudo install -d -o root -g root -m 0755 /run/sshd`; `sudo sshd -t`. This alone does not restore failed systemd units. Use the console for further recovery; never kill an unidentified listener or reboot a host before independent access is established.
+
+The new rollback records exact failed commands, return codes, bounded stderr in its root-only recovery receipt, and checks original configured/listening ports and original activation mode. It does not restart SSH for a firewall-only rollback; no automatic enable/disable conversion. A coordinated socket restart may briefly interrupt new connections; existing sessions are not guaranteed to survive. Native/custom unit configurations and older socket layouts whose declarations are not regenerated are refused rather than rewritten automatically.
 
 ## Telegram setup without exposing credentials
 
@@ -188,7 +203,7 @@ The five added mutation modules are explicit opt-in, labeled lab-only, and are n
 ### Changes from v4.1
 
 - **Separate plan/audit from apply.** No simulated success used for verification; unavailable checks are unknown, not passes.
-- **SSH transaction.** Detect current access port, preserve cloud identity directives, validate effective OpenSSH config, retain previous firewall access rules for later review, and require a fresh remote login even for authentication-only changes.
+- **SSH transaction.** Detect current access port, preserve cloud identity directives, validate effective OpenSSH config, retain both old and new configured ports until independently confirmed new access and explicit retirement, and require a fresh remote login even for authentication-only changes.
 - **Independent recovery.** The network stage snapshots tracked configuration, IPv4/IPv6 iptables runtime state where available, and recognized SSH activation state. A transient systemd timer invokes a separate root-owned Python recovery helper after ten minutes unless the operator confirms. It is not a full VM restore.
 - **Config backups.** First snapshot wins, new files are tracked, managed writes are atomic, restrictive permissions are used, and rollback errors are recorded.
 - **Idempotency-oriented core.** Unchanged managed writes are skipped; a known working AIDE database is not deleted; Docker settings are merged; existing VPN key files are not regenerated.
@@ -245,7 +260,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.5 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.6 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

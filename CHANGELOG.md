@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.2.6 — staged SSH migration and recovery correction
+
+- Address the user-reported v4.2.5 OCI Ubuntu 24.04.5 failure: verify both old/new configured and owned listeners and an independent SSH login before explicit retirement. Declining retirement retains both ports and REVIEW; live-only raw firewall rules prevent automatic old-port retirement.
+- Never disable or convert socket activation. Require a recognized active unit, KillMode=process and verified systemd/sshd listener ownership. In socket mode validate regenerated Listen declarations before coordinated unit stop, recreate /run/sshd, validate syntax, start socket, and verify owned listeners. Refuse unmanaged or unhealthy units without changes. Service mode uses reload.
+- Use scoped raw/active UFW rules for new access, preserve protective rule order; new UFW retains the staged fallback allow.
+- Record exact recovery command/errors and verify original activation state/config/listeners, including unwanted new candidate listener. Do not restart SSH on firewall-only recovery. No automatic recovery of an existing v4.2.5 orphaned daemon.
+- 158 regression tests (15 additional). New GitHub CI, real OCI socket-mode transition, timed recovery and reboot acceptance remain pending.
+
 ## v4.2.5 — confirmed port retirement and guided network maintenance
 
 - Add opt-in old SSH port retirement, recognized OpenSSH listener/socket repair, explicit pre/post independent login, per-family host firewall deny verification, separate local/external/boot/cloud evidence and timed recovery.

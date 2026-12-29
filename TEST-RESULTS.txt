@@ -111,6 +111,21 @@ test_ufw_missing_ipv6_is_explicit_review (test_network_ux.NetworkUX.test_ufw_mis
 test_ufw_precedence_failure_is_not_success (test_network_ux.NetworkUX.test_ufw_precedence_failure_is_not_success) ... ok
 test_unknown_listener_retained (test_network_ux.NetworkUX.test_unknown_listener_retained) ... ok
 test_unresolved_listener_never_claimed_closed (test_network_ux.NetworkUX.test_unresolved_listener_never_claimed_closed) ... ok
+test_unverified_new_ingress_persistence_retains_old_path (test_ssh_staged.PersistenceGate.test_unverified_new_ingress_persistence_retains_old_path) ... ok
+test_recovery_records_exact_failure_and_does_not_start_daemon (test_ssh_staged.Recovery426.test_recovery_records_exact_failure_and_does_not_start_daemon) ... ok
+test_recovery_restarts_original_socket_mode_no_enable_disable (test_ssh_staged.Recovery426.test_recovery_restarts_original_socket_mode_no_enable_disable) ... ok
+test_recovery_verifies_unexpected_candidate_listener (test_ssh_staged.Recovery426.test_recovery_verifies_unexpected_candidate_listener) ... ok
+test_declined_retirement_does_not_invent_listener_absence (test_ssh_staged.SSHStaged.test_declined_retirement_does_not_invent_listener_absence) ... ok
+test_dual_port_dropin_has_both_ports (test_ssh_staged.SSHStaged.test_dual_port_dropin_has_both_ports) ... ok
+test_hardening_stages_before_new_login (test_ssh_staged.SSHStaged.test_hardening_stages_before_new_login) ... ok
+test_managed_systemd_and_sshd_shared_listener (test_ssh_staged.SSHStaged.test_managed_systemd_and_sshd_shared_listener) ... ok
+test_nonstandard_killmode_is_refused (test_ssh_staged.SSHStaged.test_nonstandard_killmode_is_refused) ... ok
+test_orphan_after_stop_prevents_bind_and_no_process_is_killed (test_ssh_staged.SSHStaged.test_orphan_after_stop_prevents_bind_and_no_process_is_killed) ... ok
+test_reported_failed_socket_inactive_service_refused (test_ssh_staged.SSHStaged.test_reported_failed_socket_inactive_service_refused) ... ok
+test_socket_config_parser (test_ssh_staged.SSHStaged.test_socket_config_parser) ... ok
+test_socket_mode_stops_both_then_recreates_runtime_then_starts_socket (test_ssh_staged.SSHStaged.test_socket_mode_stops_both_then_recreates_runtime_then_starts_socket) ... ok
+test_socket_reload_verifies_declaration_before_stopping_units (test_ssh_staged.SSHStaged.test_socket_reload_verifies_declaration_before_stopping_units) ... ok
+test_unmanaged_listener_refused_even_if_socket_active (test_ssh_staged.SSHStaged.test_unmanaged_listener_refused_even_if_socket_active) ... ok
 test_fstab_only_changes_single_existing_tmpfs (test_verification.AdoptedControlTests.test_fstab_only_changes_single_existing_tmpfs) ... ok
 test_fstab_refuses_missing_duplicate_non_tmpfs (test_verification.AdoptedControlTests.test_fstab_refuses_missing_duplicate_non_tmpfs) ... ok
 test_generated_cron_scripts_parse_as_bash (test_verification.AdoptedControlTests.test_generated_cron_scripts_parse_as_bash) ... ok
@@ -143,8 +158,8 @@ test_immediate_and_saved_results_print_check_details (test_verification.Verifica
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
 
 ----------------------------------------------------------------------
-Ran 143 tests in 1.678s
+Ran 158 tests in 1.101s
 
 OK
 
-Additional local verification: source/tests compiled; Python 3.8 grammar parsed; version 4.2.5; OCI read-only plan and audit JSON parsed. Real PTY credential-paste fixture passed. No live firewall, systemd SSH changes, cloud control-plane writes or remote Telegram calls were executed. GitHub matrix and disposable VPS acceptance pending.
+Additional local checks: Python compilation; Python 3.8 grammar parsing; version; OCI read-only network plan and audit JSON validated. SSH activation/recovery simulations do not access live systemd or modify actual firewall/service state. Actual Ubuntu socket/service restart, OCI ingress, recovery fault injection and reboot validation remain pending.

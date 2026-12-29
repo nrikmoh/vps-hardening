@@ -61,3 +61,7 @@ The five new mutation modules are lab-only and not selected by default profiles.
 ## v4.2.5 follow-up
 
 The verification-first v4.2.4 integration is retained. The next candidate adds explicitly confirmed old-port retirement, guarded OpenSSH repair, supported host firewall configuration and secure masked Telegram input. See README and VALIDATION for scope and pending acceptance.
+
+## v4.2.6 follow-up
+
+The v4.2.5 OCI rollback failure motivated staged dual-port migration, original-mode preservation and exact recovery receipts. See VALIDATION.md; the design change is locally regression-tested and requires real systemd/OCI acceptance.

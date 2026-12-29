@@ -363,7 +363,7 @@ class FinalStabilizationTests(Base):
             o._ssh_port="29872";o._ssh_previous_port="22"
             return h.outcome("SSH test verified","VERIFIED",h.evidence("SSH","Fixture verified"))
         guard=mock.Mock()
-        with mock.patch.object(h,"current_ssh_port",return_value="22"),mock.patch.object(h,"init_backup",return_value=mock.Mock()),mock.patch.object(h,"NetworkGuard",return_value=guard),mock.patch.object(h,"harden_ssh",side_effect=migrated),mock.patch.object(h,"retire_ssh_port",return_value=(h.outcome("checked","REVIEW"),{"old_port":"22","new_port":"29872","local_closed":True,"host_cleanup":"checked","external_observation":"not tested"})) as clean,mock.patch.object(h,"verified_ssh_ports",return_value=({"29872"},{"29872"})),mock.patch.object(h,"require_local_port_closure") as check,mock.patch.object(h,"external_port_observation",return_value="not tested"),mock.patch.object(h,"record_ssh_migration") as save,contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(h,"ssh_activation_mode",return_value="socket"),mock.patch.object(h,"sshd_test",return_value=True),mock.patch.object(h,"verify_managed_ssh_listeners"),mock.patch.object(h,"current_ssh_port",return_value="22"),mock.patch.object(h,"init_backup",return_value=mock.Mock()),mock.patch.object(h,"NetworkGuard",return_value=guard),mock.patch.object(h,"harden_ssh",side_effect=migrated),mock.patch.object(h,"retire_ssh_port",return_value=(h.outcome("checked","REVIEW"),{"old_port":"22","new_port":"29872","local_closed":True,"host_cleanup":"checked","external_observation":"not tested"})) as clean,mock.patch.object(h,"verified_ssh_ports",side_effect=[({"22"},{"22"}),({"29872"},{"29872"})]),mock.patch.object(h,"require_local_port_closure") as check,mock.patch.object(h,"external_port_observation",return_value="not tested"),mock.patch.object(h,"record_ssh_migration") as save,contextlib.redirect_stdout(io.StringIO()):
             port,result=h._run_network(runner,opts,h.SystemInfo(),["ssh"],mock.Mock())
         self.assertEqual(port,"29872");self.assertEqual(clean.call_args.args[-1],"22");check.assert_called_with(runner,"22","29872");guard.confirm.assert_called_once();save.assert_called_once();self.assertEqual(result[0]["migration"]["external_observation"],"not tested")
 
@@ -555,7 +555,7 @@ class RecoveryTests(Base):
                         exec(compile(h.NETWORK_RECOVERY_SOURCE,str(script),"exec"),{"__file__":str(script)})
                     self.assertEqual(e.exception.code,0)
                 self.assertEqual(target.read_text(),"original")
-                self.assertTrue(command.called)
+                command.assert_not_called()  # firewall/config-only restoration never restarts SSH
             self.assertEqual(json.loads((d/"recovery.result.json").read_text())["errors"],[])
 
     def test_committed_recovery_does_not_execute_commands(self):
@@ -634,7 +634,8 @@ class ModuleRegressionTests(Base):
             runner.exists.side_effect=lambda name: name=="systemd-run"
             runner.capture.side_effect=lambda cmd: "active" if cmd[1:3]==["is-active","ssh.service"] or str(cmd[-1]).endswith(".timer") else ""
             guard=h.NetworkGuard(runner,bm)
-            guard.arm()
+            with mock.patch.object(h,"verified_ssh_ports",return_value=({"22"},{"22"})):
+                guard.arm()
             self.assertTrue((root/"network-recover.py").is_file())
             self.assertTrue(any(c.args[0][0]=="systemd-run" for c in runner.run.call_args_list))
             guard.confirm()

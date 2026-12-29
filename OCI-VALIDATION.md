@@ -21,3 +21,8 @@ User-reported authorized test VM, Ubuntu 24.04.5 LTS x86_64 on Oracle Cloud Infr
 | Rootkit / Lynis | scheduled | scan findings not collected |
 
 No external cloud firewall or IAM policy was automatically validated. User should review admin source CIDRs, remove only obsolete access paths after fresh-login verification and never share private keys or bot tokens. New v4.2.2 personalization and cleanup controls are not live-qualified. Complete VALIDATION.md before a stable release.
+
+
+## Reported v4.2.5 incident — supersedes earlier successes for migration
+
+The user reported a fresh OCI Ubuntu 24.04.5 x86_64 port migration failing prior to independent login. Recovery returned two generic systemctl errors; the original TCP/22 listener remained but the systemd socket was failed, service inactive, and /run/sshd missing. External TCP/22 and the new port both tested reachable, but the new listener was not visible locally. Remote SSH authentication was not established by those checks. v4.2.6 is intended to prevent this workflow and improve recovery diagnostics, but no live acceptance of the correction has been performed.

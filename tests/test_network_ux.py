@@ -70,10 +70,9 @@ class NetworkUX(Base):
         runner=mock.Mock()
         runner.run.return_value=result([], 'LISTEN 0 128 [::]:22 [::]:* users:(("systemd",pid=1,fd=64))')
         runner.capture.return_value="[::]:22 (Stream)"
-        with mock.patch.object(h,"verified_ssh_ports",side_effect=[({"29872"},{"22","29872"}),({"29872"},{"29872"})]),mock.patch.object(h,"ssh_socket_active",return_value=True),mock.patch.object(h,"sshd_test",return_value=True),mock.patch.object(h,"switch_ssh_to_service_activation") as switch:
+        with mock.patch.object(h,"verified_ssh_ports",side_effect=[({"29872"},{"22","29872"}),({"29872"},{"22","29872"}),({"29872"},{"29872"})]),mock.patch.object(h,"ssh_socket_active",return_value=True),mock.patch.object(h,"activate_ssh_configuration") as activate:
             self.assertTrue(h.repair_old_ssh_listener(runner,"22","29872"))
-        switch.assert_called_once_with(runner)
-        runner.run.assert_any_call(["systemctl","restart","ssh.service"])
+        activate.assert_called_once_with(runner,{"29872"})
 
     def test_raw_rule_top_and_check(self):
         runner=mock.Mock()

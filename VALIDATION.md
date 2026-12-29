@@ -1,3 +1,19 @@
+# v4.2.6 additional acceptance gates
+
+**Reported prior-version incident (sanitized):** On OCI Ubuntu 24.04.5 x86_64, v4.2.5 failed before the independent new-port login. After recovery, TCP/22 was owned by sshd while ssh.socket was failed, ssh.service was inactive/disabled, /run/sshd was missing, and the recovery receipt contained two nonspecific systemctl errors. External TCP tests were positive on both ports but local TCP/29872 was not observed. Actual remote SSH login and failure details remain unverified. Do not treat TCP handshake alone as proof of authentication.
+
+**Local results:** 158 regression tests passed (15 new). Mocked unit transitions and recovery receipts cover the incident, unverified listener ownership, nonstandard KillMode, socket declaration mismatch, dual-port staging, decline, persistence gate, recovery exact errors and unwanted candidate port. These are isolated tests, not real systemd socket or OCI integration qualification.
+
+Acceptance on a **fresh disposable VPS with tested provider console**:
+1. Baseline: ssh.socket/ssh.service states, KillMode, actual listener owners and original independent key login. If unhealthy or orphaned, abort before any network mutation. Test socket-activated Ubuntu 24.04 and normal daemon activation separately.
+2. Stage TCP/22 and the chosen new port; verify the generated socket declaration, coordinated stop (if socket mode), runtime directory recreation, effective config/listener owners and remote key login/sudo before retirement. Check direct login on original port while still staged. Confirm that decline commits the two-port state rather than failing or inventing closure.
+3. Retire the old port only after explicit confirmation and fresh independent login. Verify new port remains configured/listening and old port absent, both IP-family host deny/persistence, external TCP tests and SSH authentication. Reboot only with tested recovery console.
+4. Deliberately fail new login and fail socket startup under a separate console. Verify rollback on the same activation mode, expected effective/listening ports, no unwanted candidate port, and exact failure receipt if recovery is incomplete. Test original active socket and service, service-only, firewall-only rollback, and timeout.
+5. Test old socket layouts whose Listen declarations don't match (safe refusal), custom unit/unknown process refusal, and missing new access persistence (old retained). Repeat on AWS/Azure/GCP/generic supported Linux images before broader stable claims.
+6. Run the GitHub Python 3.8/3.10/3.12 matrix. Record version, sanitized evidence and residual limitations; never publish actual credentials or public addresses.
+
+---
+
 # v4.2.5 additional acceptance gates
 
 Local regression results: 143 tests passed (25 new). A real pseudo-terminal test confirms masked bracketed paste, explicit Enter submission and terminal state restoration. Firewall and systemd tests use isolated fixtures, not a live VPS.

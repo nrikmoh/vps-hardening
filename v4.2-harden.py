@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.2.5
+VPS Hardening Script v4.2.6
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -64,7 +64,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.2.5"
+SCRIPT_VERSION = "4.2.6"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -1793,7 +1793,7 @@ def provider_open_port_instructions(info: SystemInfo, port: str) -> None:
         raise HardeningError("Provider firewall change not confirmed.")
 
 
-def apply_sshd_dropin(port: str, *, password_auth: Optional[bool], allow_root: Optional[bool]) -> None:
+def apply_sshd_dropin(port: str, *, password_auth: Optional[bool], allow_root: Optional[bool], keep_port: Optional[str] = None) -> None:
     # Preserve administrator-managed identity directives, custom ciphers, Match blocks
     # and OS Login/Entra/EC2 Instance Connect authorized-key commands.
     path = SSH_DROPIN_FILE
@@ -1814,8 +1814,9 @@ def apply_sshd_dropin(port: str, *, password_auth: Optional[bool], allow_root: O
     remaining = [line for line in previous.splitlines()
                  if line.strip() and not line.lstrip().startswith("#")
                  and line.split()[0].lower() not in {k.lower() for k in settings}]
+    ordered = [f"Port {keep_port}"] if keep_port and keep_port != port else []
     body = "# VPS Hardening v4.2 — managed SSH settings\n" + "\n".join(
-        [f"{key} {value}" for key, value in settings.items()] + remaining) + "\n"
+        ordered + [f"{key} {value}" for key, value in settings.items()] + remaining) + "\n"
     atomic_write(path, body, 0o600)
     # Active Include, not a commented string. Validate effective values before restarting.
     main = SSH_CONFIG_MAIN.read_text()
@@ -1823,50 +1824,141 @@ def apply_sshd_dropin(port: str, *, password_auth: Optional[bool], allow_root: O
         atomic_write(SSH_CONFIG_MAIN, "Include /etc/ssh/sshd_config.d/*.conf\n" + main)
 
 
+def ensure_ssh_runtime(runner: CommandRunner) -> None:
+    # RuntimeDirectory can disappear when ssh.service is stopped. Recreate
+    # only the standard root-owned privilege separation directory.
+    if runner.dry_run:
+        raise HardeningError("Runtime directory setup is not a read-only operation")
+    runtime=pathlib.Path("/run/sshd")
+    if runtime.is_symlink() or (runtime.exists() and not runtime.is_dir()):
+        raise HardeningError("Unsafe /run/sshd; inspect from provider console")
+    runner.run(["install","-d","-o","root","-g","root","-m","0755","/run/sshd"])
+
+
 def sshd_test(runner: CommandRunner) -> bool:
-    # Ubuntu 24.04 socket activation removes /run/sshd whenever no
-    # ssh@.service instance is running. sshd -t fails with "Missing
-    # privilege separation directory" in that state even though the
-    # configuration is valid. Recreate the directory before validating.
-    if not runner.dry_run:
-        try:
-            os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
-            try:
-                shutil.chown("/run/sshd", user="root", group="root")
-            except Exception:
-                pass
-        except OSError as e:
-            log().debug(f"Could not create /run/sshd: {e}")
-    res = runner.run(["sshd", "-t"], check=False)
-    return res.returncode == 0
+    ensure_ssh_runtime(runner)
+    return runner.run(["sshd", "-t"], check=False).ok
 
 
 def ssh_socket_active(runner: CommandRunner) -> bool:
-    """True if SSH is currently served by systemd socket activation."""
     if runner.dry_run:
         return pathlib.Path("/lib/systemd/system/ssh.socket").exists()
     return runner.capture(["systemctl", "is-active", "ssh.socket"]).strip() == "active"
 
 
+def ssh_unit_value(runner, unit, property_name):
+    return runner.capture(["systemctl","show","-p",property_name,"--value",unit]).strip()
+
+
+def ssh_activation_mode(runner):
+    """Fail closed on an orphan listener or unrecognized activation mode."""
+    sock=ssh_unit_value(runner,"ssh.socket","ActiveState")
+    service=ssh_unit_value(runner,"ssh.service","ActiveState")
+    kill_mode=ssh_unit_value(runner,"ssh.service","KillMode")
+    if sock=="active" and service in ("active","inactive"):
+        mode="socket"
+    elif sock in ("inactive","") and service=="active":
+        mode="service"
+    else:
+        raise HardeningError(f"Unhealthy SSH units (socket={sock or 'unknown'}, service={service or 'unknown'}). Use provider console; do not manipulate orphan listeners automatically.")
+    # Stopping or restarting a service with nonstandard KillMode can end all
+    # SSH sessions. Refuse rather than override an administrator unit.
+    if kill_mode!="process":
+        raise HardeningError(f"SSH unit KillMode={kill_mode or 'unknown'}; automated network transition requires KillMode=process and recovery console")
+    return mode
+
+
+def verify_managed_ssh_listeners(runner, ports, mode):
+    """Require actual listener owners to be the recognized unit or PID 1."""
+    declared=socket_configured_ports(ssh_unit_value(runner,"ssh.socket","Listen")) if mode=="socket" else set()
+    pid=ssh_unit_value(runner,"ssh.service","MainPID")
+    rows=tcp_listener_rows(runner.run(["ss","-H","-ltnp"]).stdout)
+    for port in ports:
+        relevant=[row for p,row in rows if p==port]
+        if not relevant:
+            raise HardeningError(f"TCP/{port} listener ownership unavailable")
+        for row in relevant:
+            owners=re.findall(r'\("([^"]+)",pid=([0-9]+)',row)
+            if not owners or any(not ((name=="systemd" and process=="1" and mode=="socket" and port in declared) or (name=="sshd" and pid not in ("","0") and process==pid)) for name,process in owners):
+                raise HardeningError(f"TCP/{port} has an unmanaged/unverified listener process. Recover from provider console; do not terminate it automatically.")
+
+
+def socket_configured_ports(text):
+    return {m.group(1) for m in re.finditer(r"(?:^|\s)(?:\S+:)?([0-9]+)\s+\(Stream\)",text)}
+
+
+def ssh_marker(name, payload=None):
+    guard=_NETWORK_GUARD
+    if guard is not None:
+        with guard.operation():
+            path=guard.path/name
+            if payload is None:
+                path.touch()
+            else:
+                path.write_text(json.dumps(payload))
+
+
+
+def activate_ssh_configuration(runner, expected_ports, *, listener_change=True):
+    """Keep original activation mode. Never disable either service/unit."""
+    mode=ssh_activation_mode(runner)
+    if not sshd_test(runner):
+        raise HardeningError("OpenSSH syntax validation failed")
+    runner.run(["systemctl","daemon-reload"])
+    if mode=="socket":
+        # Noble generators derive ListenStream from sshd_config. Older/custom
+        # units may not; refuse before stopping working listeners.
+        declared=socket_configured_ports(ssh_unit_value(runner,"ssh.socket","Listen"))
+        if declared!=set(expected_ports):
+            raise HardeningError(f"Socket declaration mismatch (expected {', '.join(sorted(expected_ports))}; declared {', '.join(sorted(declared)) or 'unknown'}). Keep existing access; manual unit review needed.")
+        if not listener_change:
+            if ssh_unit_value(runner,"ssh.service","ActiveState")=="active":
+                ssh_marker("ssh-activation.started")
+                runner.run(["systemctl","reload","ssh.service"])
+            ensure_ssh_runtime(runner)
+            cfg,live=verified_ssh_ports(runner)
+            if cfg!=set(expected_ports) or not cfg<=live:
+                raise HardeningError("Authentication-only SSH update could not verify existing listeners")
+            return
+        ssh_marker("ssh-activation.started")
+        # Stop the listener-owning daemon and socket together. Leaving the
+        # inherited sshd descriptors open can cause EADDRINUSE on restart.
+        runner.run(["systemctl","stop","ssh.service","ssh.socket"])
+        remaining=listening_ports(runner.run(["ss","-H","-ltn"]).stdout)&set(expected_ports)
+        if remaining:
+            raise HardeningError("SSH listeners remained after coordinated unit stop: "+", ".join(sorted(remaining))+"; no process killed")
+        ensure_ssh_runtime(runner)
+        if not runner.run(["sshd","-t"],check=False).ok:
+            raise HardeningError("OpenSSH runtime validation failed after stopping listener units")
+        runner.run(["systemctl","start","ssh.socket"])
+        if not ssh_socket_active(runner):
+            raise HardeningError("SSH socket failed to become active")
+    else:
+        ssh_marker("ssh-activation.started")
+        runner.run(["systemctl","reload","ssh.service"])
+        if ssh_unit_value(runner,"ssh.service","ActiveState")!="active":
+            raise HardeningError("SSH service failed to remain active")
+    ensure_ssh_runtime(runner)
+    for _ in range(10):
+        cfg,live=verified_ssh_ports(runner)
+        if cfg==set(expected_ports) and cfg<=live:
+            verify_managed_ssh_listeners(runner,cfg,mode)
+            return
+        time.sleep(1)
+    raise HardeningError(f"Expected SSH configured/listening ports not verified: {', '.join(sorted(expected_ports))}")
+
+
 def switch_ssh_to_service_activation(runner: CommandRunner) -> bool:
-    if not ssh_socket_active(runner):
-        return False
-    runner.run(["systemctl", "disable", "--now", "ssh.socket"])
-    runner.run(["systemctl", "daemon-reload"])
-    runner.run(["systemctl", "enable", "--now", "ssh.service"])
-    return True
+    # Retained for API compatibility; automatic activation conversion was
+    # removed after the reported Ubuntu socket-recovery failure.
+    raise HardeningError("Automatic SSH socket-to-service conversion is disabled")
 
 
 def restart_ssh(runner: CommandRunner) -> None:
-    if ssh_socket_active(runner):
-        # Socket owns listeners; auth still comes from sshd.
-        if runner.capture(["systemctl", "is-active", "ssh.service"]) == "active":
-            runner.run(["systemctl", "reload", "ssh.service"])
-        return
-    service = "ssh.service"
-    if runner.capture(["systemctl", "show", "-p", "LoadState", "--value", service]) != "loaded":
-        service = "sshd.service"
-    runner.run(["systemctl", "reload-or-restart", service])
+    cfg,_=verified_ssh_ports(runner)
+    if not cfg:
+        raise HardeningError("Effective SSH ports unavailable")
+    activate_ssh_configuration(runner,cfg)
 
 
 def port_listening(runner: CommandRunner, port: str) -> bool:
@@ -1876,13 +1968,19 @@ def port_listening(runner: CommandRunner, port: str) -> bool:
 def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                notifier: TelegramNotifier) -> ModuleOutcome:
     log().section("SSH hardening — effective configuration and remote verification")
+    ssh_activation_mode(runner)
+    if not sshd_test(runner):
+        raise HardeningError("Existing OpenSSH configuration invalid")
     old_port = current_ssh_port(runner)
+    original_ports,original_live=verified_ssh_ports(runner)
+    if original_ports!={old_port} or old_port not in original_live:
+        raise HardeningError("Multiple or mismatched existing SSH ports; use SSH/firewall maintenance or manual review before migration")
     target = os.environ.get("SUDO_USER") or prompt_input("Existing administrative SSH username", default="root")
     try:
         account = pwd.getpwnam(target)
     except KeyError:
         raise HardeningError("Administrator account not found")
-    new_port = prompt_ssh_port(old_port)
+    new_port = str(int(prompt_ssh_port(old_port)))
     if new_port != old_port:
         if port_listening(runner, new_port):
             raise HardeningError("Requested SSH port is already listening")
@@ -1907,17 +2005,37 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     before = runner.run(context).stdout
     if key_only is not None and re.search(r"^authenticationmethods .*keyboard-interactive", before, re.M):
         raise HardeningError("Existing MFA detected; keep authentication unchanged or review manually")
+    firewall_checks=[]
+    opts._ssh_new_ingress_persisted=True
     if new_port != old_port:
         source = choose_admin_source()
-        open_host_port(runner, backup(), info, new_port, source=source)
-    apply_sshd_dropin(new_port, password_auth=key_only, allow_root=root_allowed)
+        ssh_marker("ssh-intended.json",{"new_port":new_port})
+        kind=firewall_kind(runner,info)
+        if kind=="iptables":
+            binary="ip6tables" if ipaddress.ip_network(source).version==6 else "iptables"
+            check=raw_input_rule(runner,binary,new_port,"tcp",source)
+            if check["status"]=="REVIEW" and "no rule applied" in check["detail"]:
+                raise HardeningError("Recoverable host firewall access rule unavailable")
+            firewall_checks.append(check)
+            opts._ssh_new_ingress_persisted=check["status"]=="VERIFIED"
+        elif kind=="ufw":
+            firewall_checks.extend(ufw_family_rule(runner,new_port,"tcp",source))
+        elif kind=="native-or-custom":
+            raise HardeningError("Custom host firewall: configure new SSH ingress manually; automation refused")
+        else:
+            firewall_checks.append(evidence("Host firewall","No supported active filter detected; provider ingress and login tests remain separate","REVIEW"))
+        for check in firewall_checks:
+            print(f"  [{check['status']}] {check['control']}: {check['detail']}")
+    ssh_marker("ssh-config.changed")
+    expected_ports={old_port,new_port}
+    apply_sshd_dropin(new_port, password_auth=key_only, allow_root=root_allowed, keep_port=old_port if new_port!=old_port else None)
     if not sshd_test(runner):
         raise HardeningError("sshd syntax validation failed")
     effective = runner.run(context).stdout
     values = dict(line.split(None, 1) for line in effective.splitlines() if len(line.split(None, 1)) == 2)
     ports = re.findall(r"^port (\d+)$", effective, re.M)
-    if new_port not in ports or (new_port != old_port and old_port in ports):
-        raise HardeningError("SSH port conflict/precedence issue; original settings will be restored")
+    if set(ports)!=expected_ports:
+        raise HardeningError("SSH staging configuration does not retain exactly the original and requested ports; original settings will be restored")
     if values.get("permitemptypasswords") != "no" or values.get("x11forwarding") != "no":
         raise HardeningError("SSH hardening settings overridden by earlier config")
     if key_only is not None and values.get("passwordauthentication") != "no":
@@ -1926,19 +2044,9 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         raise HardeningError("Keyboard-interactive change is overridden")
     if root_allowed is False and values.get("permitrootlogin") != "no":
         raise HardeningError("Root authentication change is overridden")
-    if new_port != old_port and ssh_socket_active(runner):
-        switch_ssh_to_service_activation(runner)
-    restart_ssh(runner)
-    for _ in range(10):
-        if port_listening(runner, new_port):
-            break
-        time.sleep(1)
-    else:
-        raise HardeningError("Expected SSH port is not listening")
+    activate_ssh_configuration(runner,expected_ports,listener_change=new_port!=old_port)
     if new_port != old_port:
-        require_local_port_closure(runner, old_port, new_port)
-        opts._ssh_previous_port = old_port
-        log().ok(f"TCP/{old_port}: no local listening socket and absent from effective sshd configuration.")
+        print(f"  [VERIFIED] TCP/{old_port} and TCP/{new_port} are both configured and listening; old access retained.")
     # Test remote auth, not just the banner, even when the port is unchanged.
     print(f"  Open a NEW terminal: ssh -p {new_port} {target}@<your reachable public IP/DNS or private access endpoint>")
     print("  Verify login and sudo. Keep this original session open.")
@@ -1947,18 +2055,21 @@ def harden_ssh(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
     log().ok(f"Operator confirmed independent SSH access on TCP/{new_port}. Old firewall rules will be reviewed separately.")
     # SSH_CONNECTION describes the old connection; keep new effective port in run state.
     opts._ssh_port = new_port
+    if new_port != old_port:
+        opts._ssh_previous_port=old_port
     checks = [
         evidence("OpenSSH syntax", "sshd -t succeeded"),
         evidence("Effective SSH settings", "Empty passwords and X11 forwarding disabled in tested context"),
         evidence("Live SSH port", "Expected TCP listener observed"),
         evidence("Independent login", "Operator confirmed fresh login and administrative access", "OPERATOR"),
+        *firewall_checks,
     ]
     if key_only is not None:
         checks.append(evidence("Password and keyboard-interactive SSH", "Both disabled in tested effective configuration"))
     if root_allowed is False:
         checks.append(evidence("Root SSH", "Direct root login disabled in tested effective configuration"))
     if new_port != old_port:
-        checks.append(evidence("Previous TCP port", f"TCP/{old_port} absent from effective config and local sockets"))
+        checks.append(evidence("Staged previous TCP port", f"TCP/{old_port} retained until separately confirmed retirement", "OPERATOR"))
     return outcome("SSH settings and listener verified; independent access confirmed", "VERIFIED", *checks)
 
 
@@ -1988,7 +2099,7 @@ def require_local_port_closure(runner: CommandRunner, old: str, new: str) -> Non
     configured = set(re.findall(r"^port (\d+)$", cfg, re.M))
     live = listening_ports(runner.run(["ss", "-H", "-ltn"]).stdout)
     if new not in configured or new not in live or old in configured or old in live:
-        raise HardeningError("Port closure not verified: old configured/listening or new configured/listening port missing; use verified recovery path")
+        raise HardeningError(f"Port closure not verified: old TCP/{old} configured={old in configured}, listening={old in live}; new TCP/{new} configured={new in configured}, listening={new in live}")
 
 
 def read_ssh_migration() -> dict:
@@ -2179,7 +2290,7 @@ def first_old_port_drop(output: str, port: str) -> bool:
 def raw_input_rule(runner, binary, port, proto, source, deny=False):
     """Insert a retirement deny first or allow before terminal deny; preserve other rules."""
     if not runner.exists(binary):
-        return evidence(binary,"Family backend unavailable; inspect manually","REVIEW")
+        return evidence(binary,"Family backend unavailable; no rule applied; inspect manually","REVIEW")
     if _NETWORK_GUARD is not None:
         snapshot=_NETWORK_GUARD.path/(binary+".save")
         if not snapshot.is_file() or "*filter\n" not in snapshot.read_text():
@@ -2300,6 +2411,7 @@ def repair_old_ssh_listener(runner, old, active):
                 print("  systemd socket ownership is not confirmed; no service will be stopped.")
                 return False
     if old in configured:
+        ssh_activation_mode(runner)
         # Only exact Port directives in standard files; arbitrary includes,
         # ListenAddress and Match policies require manual review.
         edits=[]
@@ -2311,16 +2423,14 @@ def repair_old_ssh_listener(runner, old, active):
         if not edits:
             print("  Old effective port is set outside recognized Port directives; review SSH configuration.")
             return False
+        ssh_marker("ssh-config.changed")
         for path,updated in edits: atomic_write(path,updated)
         cfg,_=verified_ssh_ports(runner)
         if old in cfg or active not in cfg or not sshd_test(runner):
             raise HardeningError("SSH retirement configuration verification failed")
-    if old in live:
-        if ssh_socket_active(runner):
-            switch_ssh_to_service_activation(runner)
-        if not sshd_test(runner):
-            raise HardeningError("SSH syntax verification failed")
-        runner.run(["systemctl","restart","ssh.service"])
+    if old in live or old in configured:
+        current_config,_=verified_ssh_ports(runner)
+        activate_ssh_configuration(runner,current_config)
     for _ in range(10):
         cfg,live=verified_ssh_ports(runner)
         if old not in cfg and old not in live and active in cfg and active in live:
@@ -2438,6 +2548,10 @@ def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             raise HardeningError("Install UFW before running the network module")
         source = choose_admin_source()
         runner.run(["ufw", "allow", "from", source, "to", "any", "port", ssh_port, "proto", "tcp"])
+        staged_old=getattr(opts,"_ssh_previous_port",None)
+        if staged_old and staged_old!=ssh_port:
+            print(f"  Retaining staged fallback TCP/{staged_old} for the selected administrative CIDR until retirement.")
+            runner.run(["ufw","allow","from",source,"to","any","port",staged_old,"proto","tcp"])
         runner.run(["ufw", "default", "deny", "incoming"])
         runner.run(["ufw", "default", "allow", "outgoing"])
         ipv6 = pathlib.Path("/etc/default/ufw")
@@ -2459,10 +2573,14 @@ def configure_ufw(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             raise HardeningError("New UFW active/default policy verification failed")
         # Verify the exact selected source/port for each active family.
         applied_rules=ufw_family_rule(runner,ssh_port,"tcp",source)
+        if staged_old and staged_old!=ssh_port:
+            applied_rules.extend(ufw_family_rule(runner,staged_old,"tcp",source))
         for port in requested_web:
             applied_rules.extend(ufw_family_rule(runner,port,"tcp",None))
         if not prompt_yes_no(f"Did a fresh SSH login on TCP/{ssh_port} succeed after enabling UFW?", default=False):
             raise HardeningError("Firewall access not independently verified")
+        if staged_old and staged_old!=ssh_port and not fresh_admin_login(staged_old,"Verify staged fallback after UFW activation"):
+            raise HardeningError("Staged fallback login not independently verified")
         return outcome("UFW activated; default policy and fresh login verified", "REVIEW" if any(c["status"]=="REVIEW" for c in applied_rules) else "VERIFIED",
             evidence("UFW", "Active; incoming deny and outgoing allow observed"), *applied_rules,
             evidence("SSH access", "Fresh login confirmed by operator", "OPERATOR"),
@@ -5057,7 +5175,8 @@ def inspect_report(opts: RunOptions, selected: list[str]) -> int:
 # The independent, root-owned recovery helper deliberately depends only on
 # its own manifest/snapshots and Python standard library, not this process.
 NETWORK_RECOVERY_SOURCE = r"""
-import fcntl, json, os, pathlib, shutil, subprocess, sys
+import fcntl, json, os, pathlib, re, shutil, subprocess, sys
+os.umask(0o077)
 base = pathlib.Path(__file__).resolve().parent
 with (base / "recovery.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -5071,10 +5190,18 @@ with (base / "recovery.lock").open("a") as lock:
         try:
             p = subprocess.run(args, input=data, text=True, timeout=60, capture_output=True)
             if p.returncode and required:
-                errors.append("command " + args[0])
-        except (OSError, subprocess.TimeoutExpired):
+                errors.append({"command":args,"returncode":p.returncode,"stderr":p.stderr.strip()[-700:]})
+            return p if p.returncode==0 else None
+        except (OSError, subprocess.TimeoutExpired) as exc:
             if required:
-                errors.append("command " + args[0])
+                errors.append({"command":args,"error":type(exc).__name__})
+            return None
+    def runtime_directory():
+        path=pathlib.Path("/run/sshd")
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            errors.append({"check":"Unsafe /run/sshd"})
+            return False
+        return run(["install","-d","-o","root","-g","root","-m","0755","/run/sshd"]) is not None
     manifest = json.loads((base / "manifest.json").read_text())
     state = json.loads((base / "network.json").read_text())
     # Disable newly-enabled UFW before restoring original config and rules.
@@ -5110,24 +5237,49 @@ with (base / "recovery.lock").open("a") as lock:
         snapshot = base / (binary + ".save")
         if snapshot.exists():
             run([binary + "-restore", "-w", "15"], snapshot.read_text())
-    run(["systemctl", "daemon-reload"])
-    if state["ssh_socket"]:
-        run(["systemctl", "disable", "--now", "ssh.service"], required=False)
-        run(["systemctl", "enable", "--now", "ssh.socket"], required=True)
-        run(["systemctl", "restart", "ssh.socket"])
-        if state["ssh_service"]:
-            run(["systemctl", "start", "ssh.service"])
-        if not state["ssh_socket_enabled"]:
-            run(["systemctl", "disable", "ssh.socket"], required=False)
-    else:
-        if state["ssh_socket_loaded"]:
-            run(["systemctl", "disable", "--now", "ssh.socket"], required=False)
-        if state["ssh_service_enabled"]:
-            run(["systemctl", "enable", "ssh.service"], required=False)
-        else:
-            run(["systemctl", "disable", "ssh.service"], required=False)
-        if state["ssh_service"]:
-            run(["systemctl", "restart", "ssh.service"])
+    config_changed=(base/"ssh-config.changed").exists()
+    activation_started=(base/"ssh-activation.started").exists()
+    # No unnecessary SSH restart for a firewall-only rollback. New apply
+    # never changes enabled states or converts activation modes.
+    if config_changed or activation_started:
+        run(["systemctl","daemon-reload"])
+        if activation_started:
+            mode=run(["systemctl","show","-p","KillMode","--value","ssh.service"])
+            if mode is None or mode.stdout.strip()!="process":
+                errors.append({"check":"SSH unit KillMode not process; refused automatic service stop"})
+            elif state["ssh_socket"]:
+                # Both original units share listener file descriptors; stop
+                # them together, restore runtime directory, start socket first.
+                stopped=run(["systemctl","stop","ssh.service","ssh.socket"])
+                if stopped is not None and runtime_directory() and run(["sshd","-t"]) is not None:
+                    if run(["systemctl","start","ssh.socket"]) is not None and state.get("ssh_service"):
+                        run(["systemctl","start","ssh.service"])
+            else:
+                if runtime_directory() and run(["sshd","-t"]) is not None:
+                    run(["systemctl","reload-or-restart","ssh.service"])
+    # Never claim restored access merely because systemctl returned zero.
+    expected=set(state.get("ssh_ports",[]))
+    if expected and runtime_directory():
+        syntax=run(["sshd","-t"])
+        effective=run(["sshd","-T"]) if syntax is not None else None
+        sockets=run(["ss","-H","-ltn"])
+        active=run(["systemctl","is-active","ssh.socket" if state["ssh_socket"] else "ssh.service"])
+        configured=set(re.findall(r"^port ([0-9]+)$",effective.stdout,re.M)) if effective else set()
+        live=set()
+        if sockets:
+            for row in sockets.stdout.splitlines():
+                fields=row.split()
+                offset=1 if fields and fields[0]=="LISTEN" else 0
+                if len(fields)>=offset+4 and all(x.isdigit() for x in fields[offset:offset+2]):
+                    match=re.search(r":([0-9]+)$",fields[offset+2])
+                    if match: live.add(match.group(1))
+        intended=base/"ssh-intended.json"
+        candidate=json.loads(intended.read_text()).get("new_port") if intended.exists() else None
+        unexpected_candidate=bool(candidate and candidate not in expected and candidate in live)
+        if configured!=expected or not expected<=live or unexpected_candidate or active is None or active.stdout.strip()!="active":
+            errors.append({"check":"Original SSH mode/config/listeners not verified",
+                           "expected":sorted(expected),"configured":sorted(configured),
+                           "expected_live":sorted(expected & live),"unexpected_candidate_listener":unexpected_candidate})
     (base / "recovery.result.json").write_text(json.dumps({"errors": errors}))
     sys.exit(1 if errors else 0)
 """
@@ -5158,6 +5310,10 @@ class NetworkGuard:
         }
         if not state["ssh_socket"] and not state["ssh_service"]:
             raise HardeningError("No recognized active Debian/Ubuntu SSH unit; network checkpoint refused")
+        cfg,live=verified_ssh_ports(self.runner)
+        if not cfg or not cfg<=live:
+            raise HardeningError("Original SSH listeners cannot be verified for recovery")
+        state["ssh_ports"]=sorted(cfg)
         (self.path / "network.json").write_text(json.dumps(state))
         for binary in ("iptables", "ip6tables"):
             if self.runner.exists(binary + "-save"):
@@ -5225,6 +5381,12 @@ class NetworkGuard:
             result = self.runner.run(["/usr/bin/python3", str(self.path / "network-recover.py")],
                                      timeout=300, check=False)
             receipt = json.loads((self.path / "recovery.result.json").read_text())
+            for item in receipt.get("errors",[]):
+                if isinstance(item,dict):
+                    print("  [RECOVERY REVIEW] "+(" ".join(item.get("command",[])) or str(item.get("check","recovery failure")))+
+                          (f" rc={item['returncode']}" if "returncode" in item else ""))
+                else:
+                    print("  [RECOVERY REVIEW] "+str(item))
             return result.ok and not receipt.get("errors")
         except (OSError, ValueError, HardeningError):
             return False
@@ -5233,6 +5395,15 @@ class NetworkGuard:
 def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                  chosen: list[str], notifier: TelegramNotifier) -> tuple[str, list[dict]]:
     global BACKUP, _NETWORK_GUARD
+    if not runner.exists("sshd"):
+        raise HardeningError("OpenSSH server must already be installed and reachable")
+    initial_mode=ssh_activation_mode(runner)
+    if not sshd_test(runner):
+        raise HardeningError("Existing SSH syntax invalid; restore console access before applying")
+    initial_config,initial_live=verified_ssh_ports(runner)
+    if not initial_config or not initial_config<=initial_live:
+        raise HardeningError("Existing configured SSH listeners do not match runtime; inspect before applying")
+    verify_managed_ssh_listeners(runner,initial_config,initial_mode)
     ssh_port = current_ssh_port(runner)
     results = []
     # Install UFW only if requested and no existing firewall detected; package
@@ -5272,7 +5443,11 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
                     alternative=sorted((cfg & live)-{str(int(old))},key=int)
                     if alternative and (ssh_port==str(int(old)) or len(alternative)>1):
                         ssh_port=selection_prompt("Verified configured/listening SSH port to KEEP",tuple(alternative),alternative[0])
-                module_result,migration = retire_ssh_port(runner,info,ssh_port,old)
+                if not getattr(opts,"_ssh_new_ingress_persisted",True):
+                    module_result=outcome("previous port retained: new firewall rule boot persistence unverified","REVIEW",
+                                          evidence("SSH retirement","Do not remove old access until new host rule persistence verified","REVIEW"))
+                else:
+                    module_result,migration = retire_ssh_port(runner,info,ssh_port,old)
             guard.ensure_active()
             item=checked_result(name,module_result,time.monotonic()-started)
             results.append(item)
@@ -5284,11 +5459,15 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
             if migration is None:
                 # Offer closure even if the SSH port was just migrated.
                 if "ssh-cleanup" not in chosen:
-                    extra,migration=retire_ssh_port(runner,info,ssh_port,previous)
+                    if getattr(opts,"_ssh_new_ingress_persisted",True):
+                        extra,migration=retire_ssh_port(runner,info,ssh_port,previous)
+                    else:
+                        extra=outcome("previous port retained: new firewall rule boot persistence unverified","REVIEW",evidence("SSH retirement","Verify persistence before removing old access","REVIEW"))
                     results.append(checked_result("ssh-cleanup",extra,0))
                 if migration is None:
-                    migration={"old_port":previous,"new_port":ssh_port,"local_closed":True,"host_cleanup":"not requested","external_observation":"not tested","cloud":"manual review"}
-            require_local_port_closure(runner,previous,ssh_port)
+                    cfg,live=verified_ssh_ports(runner)
+                    migration={"old_port":previous,"new_port":ssh_port,"local_closed":previous not in cfg and previous not in live,"host_cleanup":"retirement declined or unresolved","external_observation":"not tested","cloud":"manual review"}
+                    print(f"  [REVIEW] Previous TCP/{previous} retirement not completed; new verified access is retained.")
         if migration is not None:
             cfg,live=verified_ssh_ports(runner)
             if migration["new_port"] not in cfg or migration["new_port"] not in live:
@@ -5319,13 +5498,14 @@ def _run_network(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
         # Record cloud/external limitations without pretending the external observation is automated.
         for item in results:
             if item["module"] in ("ssh","ssh-cleanup"):
+                skipped=item["state"]=="SKIPPED"
                 item["migration"]=dict(opts._ssh_migration)
                 item["verification"].append(evidence("Final local port transition",
                     (f"TCP/{opts._ssh_migration['old_port']} absent; TCP/{opts._ssh_migration['new_port']} configured/listening" if opts._ssh_migration["local_closed"] else "Old listener unresolved"),"VERIFIED" if opts._ssh_migration["local_closed"] else "REVIEW"))
                 observation=opts._ssh_migration["external_observation"]
                 item["verification"].append(evidence("External observation",observation,
                     "OPERATOR" if observation.startswith("old unreachable") else "REVIEW"))
-                if not opts._ssh_migration["local_closed"] or not observation.startswith("old unreachable") or opts._ssh_migration.get("history")=="not saved / review":
+                if not skipped and (not opts._ssh_migration["local_closed"] or not observation.startswith("old unreachable") or opts._ssh_migration.get("history")=="not saved / review"):
                     item["state"]="REVIEW"
                 item["verification"].append(evidence("Provider ingress","Cloud-side rules not modified","MANUAL"))
     for item in results: show_module_result(item)
