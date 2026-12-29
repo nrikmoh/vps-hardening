@@ -1,10 +1,10 @@
-# VPS Hardening v4.2.4
+# VPS Hardening v4.2.5
 
 **OCI-first, provider-aware Linux security hardening | standalone Python | portfolio release candidate**
 
 An evolution of [v4.1-harden.py](https://github.com/nrikmoh/vps-hardening/blob/main/v4.1-harden.py). The goal is repeatable, auditable host hardening for cloud virtual machines without silently replacing existing security policies or locking out an administrator.
 
-> **Release status:** v4.2.4 verification-first release candidate. Previous releases passed GitHub Actions (Python 3.8/3.10/3.12) and a user-reported OCI Ubuntu 24.04 x86_64 trial. The updated verification contract, imported Bash controls, personalization and guarded network changes are local regression-tested only; this build has not been applied to a live VPS. Test on a disposable VM with console and snapshot before use. This is not a certified baseline or multi-cloud qualification. No cloud API rules are modified.
+> **Release status:** v4.2.5 release candidate. 143 local regression tests passed, including a real pseudo-terminal credential paste test. Previous releases passed GitHub Actions and were trialed on OCI. This candidate's actual firewall, OpenSSH socket repair and reboot behavior still require disposable-VM acceptance testing and new CI. It is not a compliance certification or proof of multi-cloud qualification. Cloud API rules are never modified.
 
 ## Quick start — beginners
 
@@ -21,7 +21,7 @@ The plain apply command now launches a provider-aware menu rather than silently 
 sudo python3 v4.2-harden.py
 ```
 
-Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help or **0** to cancel without applying.
+Select **1 (Full interactive hardening)** to review every available feature in a single session. Each module has a plain-language explanation, a risk/status label and a yes/no prompt. Enter accepts the displayed recommendation. You must approve the final plan and the existing safety confirmations before changes; all experimental operations remain opt-in and should only run in disposable labs. Select **6 (Custom)** to start with modules off, particularly if you already hardened this host. For a direct guided launch, use `sudo python3 v4.2-harden.py --profile guided`. Select **7** for read-only auditing, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for the last run report or **0** to cancel without applying.
 
 The menu is an apply entry point, requiring sudo and an interactive terminal. `--dry-run`, `--audit-only`, `--status`, `--list-modules`, `--beginner-guide`, explicit profiles and explicit module lists do not open it. Read-only `--dry-run` without a profile continues to plan Balanced; use `--profile` or `--modules` to preview another explicit selection.
 
@@ -74,18 +74,42 @@ sudo python3 v4.2-harden.py --modules personalize
 - Option 1 creates a **new local non-root sudo administrator**. If the current local sudo user has eligible plain public keys in a safely owned standard authorized_keys file, select the existing trusted key by fingerprint (no need to paste or generate one). Otherwise supply a valid **public key** (the `.pub` file, never the private key). Existing personal sudo accounts with verified eligible keys are retained without changing their keys or passwords; confirm independent login and sudo. Restricted keys, symlinked files, provider-managed identity and unknown key policy are not silently copied; review those manually. The script does not copy private keys. The script refuses to overwrite accounts or homes and checks effective key-only SSH globally and in the new user's connection context before setting the password with `passwd`. The password is for sudo and console; it does not turn on SSH password login. Review managed identities, other Match contexts and sudo policy. Independently verify the new login and password-prompted sudo in a second terminal. Original administrator remains unchanged even if creation is incomplete. Account creation is not rolled back by generic file backups.
 - Options 2 and 3 require a **standalone** execution from a verified replacement local sudo user, not `ubuntu`, and Ubuntu only. They refuse while `ubuntu` has running processes. Review cloud-init, IAM/managed identity, services, cron, sudoers, files, backups and console first. Option 2 expires the `ubuntu` account via the account database (retains the existing password-lock state and home) with best-effort expiry rollback if replacement access is not confirmed. Expiration is not deletion; verify PAM and cloud-init behavior, reboot only in a recoverable lab, and retain the snapshot. Option 3 removes an already expired local `ubuntu` account with typed confirmation, **without** deleting its home or using force. Account deletion is not reversible by the script. File ownership may be orphaned; review UID reuse, dependencies and cloud-init recreation manually. Do not retire the currently active administrator.
 
-## Previous SSH port verification and cleanup
+## SSH port retirement and firewall configuration
 
-A listener, local firewall allowance and cloud firewall rule are distinct. Since v4.2.3, a successful migration requires the old port to be absent from effective sshd configuration and local IPv4/IPv6 TCP listening sockets, and the new port to be configured and listening. A fresh independent login is required. If the checks fail, the guarded migration aborts and attempts recovery. The guided migration automatically offers review of the old host allow rule; removal remains optional. Inspect locally:
+A local TCP listener, a host firewall rule and a cloud firewall rule are distinct. A port migration must verify the old port is absent from effective OpenSSH configuration and local sockets and the new port is configured/listening. For existing installations, choose **menu 9 → 1**, or:
 
 ```bash
-sudo sshd -T | grep '^port '
-sudo ss -ltnp
-sudo iptables -S INPUT
-sudo ip6tables -S INPUT
+sudo python3 v4.2-harden.py --modules ssh-cleanup
 ```
 
-For an obsolete port **not configured or listening**, `sudo python3 v4.2-harden.py --modules ssh-cleanup` can review and optionally retire exact single-port TCP ACCEPT rules from recognized raw iptables INPUT chains with existing persistence files, under the existing network recovery checkpoint. It refuses if the old port is in use, the new listener can't be verified or the policy is custom. It skips UFW/native/custom policies, broad matches, jumps, ranges and unknown rule types. Confirm new independent SSH access before and after removal. The cloud-side old rule remains manual in the applicable NSG/security list. Removing one exact rule does not prove the port is blocked by all rules; review IPv4, IPv6, other matches and external reachability. The tool asks you to test both ports from an independent authorized client (PowerShell commands are printed). An untested externally reachable path stays REVIEW; reporting the new port unreachable triggers recovery. A successful result is scoped to the tested client, not all network paths. Review/remove obsolete provider ingress manually only after the new access works. Review the active port's admin-source CIDR; a new explicit confirmation is required for unrestricted source addresses, but existing broad rules are NOT modified automatically.
+- Enter the previous port (default 22 or last recorded old port). The tool protects the selected working SSH port, requires explicit consent and a fresh independent login before changing anything.
+- On a recognized old OpenSSH listener, inspect the owner, remove only exact old global Port directives in standard configuration files where needed, validate OpenSSH and repair verified ssh.socket ownership under timed recovery. Never kill unrelated or unverified processes. An unresolved listener can only be blocked at the host firewall with separate consent and remains REVIEW.
+- Raw OCI-style iptables: insert a narrow DROP rule for **new TCP connections** in each recoverable IP family at the beginning of INPUT. Do not flush, delete provider rules or affect established sessions deliberately. UFW: insert and verify first user deny rules per family. Earlier UFW internal paths, other nftables chains, forwarding and cloud policies are separate. Existing allow rules may remain below the deny. Not proof of all paths being closed.
+- For existing raw rules.v4/rules.v6, edit only the relevant INPUT rule, use iptables-restore --test and verify read-back plus enabled netfilter-persistent. If no verified persistence file/service, mark live-only REVIEW. Never snapshot transient Fail2ban chains into new persistence files automatically.
+- Before committing, require a second fresh login on the retained port and ask for independent TCP tests. If the new port is unreachable, choose recovery. If local listener, firewall, IPv6, persistence or external results are unresolved, report REVIEW rather than falsely claiming closure.
+
+Run the external checks on your **own computer** (PowerShell):
+
+```powershell
+$Vps = "YOUR_VPS_ADDRESS"
+Test-NetConnection -ComputerName $Vps -Port 22 -InformationLevel Quiet
+Test-NetConnection -ComputerName $Vps -Port 29872 -InformationLevel Quiet
+```
+
+Replace 29872 with the actual retained port. Expect False for old and True for new, and open a fresh SSH login with sudo. Test every public IPv4/IPv6 address and relevant network path separately. Remove obsolete cloud-side security rules in the provider console after access verification; the script never changes cloud APIs. If an OCI NSG or security list still permits 22, remove it manually after testing. Reboot and repeat checks in a disposable lab.
+
+**Configure an existing host firewall:** menu 9 → 2 or `sudo python3 v4.2-harden.py --modules firewall`. View IPv4/IPv6 rules, add a custom TCP/UDP port or web ports 80/443 from a selected CIDR, and verify the installed rule. Adds preserve earlier protective rules (including intrusion-prevention jumps) and raw provider policies: new raw allows go before terminal unconditional deny, UFW allows are appended. An earlier rule may still block the requested service; test externally. Do not enable UFW over OCI iptables. No automatic native/custom nftables policy editing or unrestricted firewall resets. Existing broad allows are not narrowed by adding scoped permits. Public IPv4 source: 0.0.0.0/0; public IPv6 source: ::/0 (separate operation).
+
+## Telegram setup without exposing credentials
+
+Select menu 10 or `sudo python3 v4.2-harden.py --modules telegram`. Choose masked input (recommended): paste with your terminal's supported shortcut (Windows Terminal often Ctrl+Shift+V, or right-click), then press Enter. Stars acknowledge characters, not their contents. Copy only the token from BotFather, no surrounding quotes or line break. Enter numeric chat ID separately; send /start to your bot. If the terminal cannot paste, choose classic invisible input or private file mode:
+
+```bash
+sudo sh -c 'umask 077; nano /root/vps-telegram-input.txt'
+sudo chmod 600 /root/vps-telegram-input.txt
+```
+
+File line 1 is the bot token, line 2 the numeric chat ID. Select method 3 and enter the file path. The file must be a regular, root-owned mode 0600 file; remove it with `sudo rm /root/vps-telegram-input.txt` after verification. Never pass credentials as CLI arguments or paste them in chat, logs or issue reports. An accepted Telegram getMe and sendMessage are required before storing new credentials. Cancel or choose 0 to skip and continue other modules; three failed input attempts skip. Rotate any credentials that were actually exposed.
 
 ## Advanced quick start
 
@@ -169,7 +193,7 @@ The five added mutation modules are explicit opt-in, labeled lab-only, and are n
 - **Config backups.** First snapshot wins, new files are tracked, managed writes are atomic, restrictive permissions are used, and rollback errors are recorded.
 - **Idempotency-oriented core.** Unchanged managed writes are skipped; a known working AIDE database is not deleted; Docker settings are merged; existing VPN key files are not regenerated.
 - **APT optimization.** Cache successful repository refresh per run; failed refresh remains retryable; installation uses a lock timeout and a noninteractive package frontend. No global unattended package cleanup or automatic reboot.
-- **Credential protection.** Do not log command arguments or stdout/stderr; Telegram token entry is hidden; optional service receives its credential via systemd LoadCredential when available. Older systemd images use notifier-only mode. New monitoring scripts use local logs rather than exposing a bot token to curl command lines.
+- **Credential protection.** Do not log command arguments or stdout/stderr; Telegram token entry is masked (or hidden/private-file mode); optional service receives its credential via systemd LoadCredential when available. Older systemd images use notifier-only mode. New monitoring scripts use local logs rather than exposing a bot token to curl command lines.
 - **Storage safety.** LUKS module creates a new file-backed lab image only, rejects existing image/mapper names, and optionally enrolls and tests a recovery keyfile. It does not edit boot/mount config or format existing block devices.
 - **Experimental and guide-only controls.** TOTP/SPA restriction is deferred pending per-user VM tests; Livepatch guides official subscription setup; remote syslog creates a disabled example. Original v4.1 remains the historical reference.
 - **Honest evidence.** Structured plan, audit, last-run state, module durations and explicit review/unknown outcomes.
@@ -221,7 +245,7 @@ python3 -m unittest discover -s tests -v
 
 No root or third-party Python package is needed for the tests. **118 local regression tests passed** using Python 3.12.16 in the development workspace. The suite exercises provider fixtures, CLI overrides, read-only isolation, backup first-write behavior, rollback failure tracking, recovery helper idempotency, guard behavior with mocked systemd commands, key enrollment command ordering, AIDE baseline preservation, Docker config merge, local old-port closure, explicitly reported external observations, durable migration history, safe public-key reuse, recovery locking and conflicting intrusion engines. The additional 30 tests cover dispatch result loss, explicit verification contract, effective APT policy, AppArmor, Fail2ban runtime, audit watches, mount options and generated cron-script syntax. The exact test output is included in TEST-RESULTS.txt.
 
-The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.4 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
+The CI workflow pins Ubuntu 24.04 and tests Python 3.8, 3.10 and 3.12. v4.2.0 and v4.2.1 prereleases passed all six GitHub checks. The user-reported v4.2.1 OCI trial processed 13 selected entries, including a successful operator-confirmed SSH change, auditd activation and a failed Telegram verification. See OCI-VALIDATION.md for sanitized evidence and unresolved checks. The user reported six passing CI checks for v4.2.2 PR #3. This v4.2.5 build requires new CI and live lab tests. No live apply was executed by the assistant. See VALIDATION.md for reproducible acceptance criteria and a portfolio-ready evidence checklist.
 
 ## Threat model and limitations
 

@@ -19,7 +19,7 @@ This is a guided, OCI-first security tool for supported Ubuntu/Debian Linux VMs,
    sudo python3 v4.2-harden.py
    ```
 
-5. Select **1** for all module choices in a single plan, **3** for Balanced or **6** for custom. Read each explanation; `y` means include and `n` means skip. Enter uses the displayed default. Existing hardened machines should skip unnecessary repeat work. Selecting a module is a plan, not final apply consent. The script subsequently summarizes the plan, performs preflight and asks further confirmations. Select **7** for read-only audit, **8** for help, **0** to exit. Do not select unknown or experimental features on a server you rely on.
+5. Select **1** for all module choices in a single plan, **3** for Balanced or **6** for custom. Read each explanation; `y` means include and `n` means skip. Enter uses the displayed default. Existing hardened machines should skip unnecessary repeat work. Selecting a module is a plan, not final apply consent. The script subsequently summarizes the plan, performs preflight and asks further confirmations. Select **7** for read-only audit, **8** for help, **9** for SSH/firewall maintenance, **10** for Telegram only, **11** for saved results, **0** to exit. Do not select unknown or experimental features on a server you rely on.
 
 ## Understand the options
 
@@ -49,7 +49,9 @@ Use `sudo python3 v4.2-harden.py --modules personalize` after your original key-
 
 After the second session works, leave the old account in place until you have a tested snapshot and confirm no automation or service relies on it. To expire the default Ubuntu user, log in AS the new account, end all `ubuntu` sessions without killing services, and run the personalization module alone; choose 2. Do not expire or remove the active administrator. Expiration retains files. Only after recovery and persistence checks, choose 3 from the replacement account if you really need deletion; it removes the expired account entry but keeps files and home, which may have orphaned UID ownership. Cloud-init or managed identity systems may recreate users. Do not try this on a production host first.
 
-During a port change the script now requires the old port to stop listening and the new port to be configured and listening before it commits. It offers optional narrow old-rule cleanup. If SSH moved from port 22 in an earlier run, check `sudo sshd -T | grep '^port '` and `sudo ss -ltnp`; then inspect both local and cloud firewall rules. An allow rule is not a listening service. On recognized raw iptables policy with a verified new listener, `sudo python3 v4.2-harden.py --modules ssh-cleanup` offers narrow cleanup of exact stale rules under the network checkpoint. It never automatically removes cloud rules or closes a listening port; other policies require manual review. Restrict administrative source CIDRs rather than relying on a random port as authentication. Keep console recovery and a verified new login.
+To close the old port, select **9 → 1** from the new maintenance menu, or run `sudo python3 v4.2-harden.py --modules ssh-cleanup`. Enter the old port (usually 22). Verify the displayed retained port before answering yes. Open a second terminal and confirm the new SSH key login and sudo. A ten-minute recovery timer protects tracked changes; do not close your first terminal. The tool will only repair a recognized OpenSSH listener, add targeted host denies for new connections in supported firewalls, report IPv4/IPv6 and persistence separately, and ask you to repeat the independent login. It will not kill an unidentified service or alter cloud rules. If the old listener remains unresolved or any check is missing, it reports REVIEW.
+
+To configure your existing firewall, choose **9 → 2**. Select 1 to view current rules, 2 to allow a custom TCP/UDP port from a CIDR, 3 to allow web ports 80/443, 0 to finish. For public web IPv4 use 0.0.0.0/0; for public IPv6 use ::/0 separately. For private admin or app access prefer a trusted source CIDR. The editor preserves other existing rules, adds allows without bypassing earlier protective rules, and does not layer UFW on OCI iptables. It cannot narrow an existing broad allow simply by adding a scoped allow. Test the service from your intended client and configure the provider's corresponding cloud ingress manually.
 
 From your Windows PowerShell, substitute your actual VPS address and new SSH port:
 
@@ -61,6 +63,10 @@ Test-NetConnection -ComputerName $Vps -Port $NewPort -InformationLevel Quiet
 ```
 
 Expected: the old port returns False and the new returns True. Also open a new SSH session and verify sudo. Enter the observed result when the script asks; if not tested, select 0. If the old port still responds, investigate host and provider rules; if the new port is unreachable, select the recovery option and use the verified console as needed. A False result tests only this client/network path. Replace 22 with your actual previous port if different.
+
+## Telegram: why you could not see the token
+
+The old prompt did not echo characters, including pasted ones. Use menu **10** and choose **1 (masked)**. Paste the token (Windows Terminal usually Ctrl+Shift+V or right-click); stars appear. Press Enter. Paste numeric chat ID separately. Esc cancels and 0 skips setup. The script now limits failed input attempts and does not interrupt the remaining modules just because you skip Telegram. If paste still fails, select method 3 and follow the private two-line credential-file directions in README. Protect the file, delete it after use, and never send the token to anyone. Telegram must accept a test message before new credentials are saved.
 
 ## After the run
 

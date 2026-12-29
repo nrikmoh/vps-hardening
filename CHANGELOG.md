@@ -1,5 +1,14 @@
 # Changelog
 
+## v4.2.5 — confirmed port retirement and guided network maintenance
+
+- Add opt-in old SSH port retirement, recognized OpenSSH listener/socket repair, explicit pre/post independent login, per-family host firewall deny verification, separate local/external/boot/cloud evidence and timed recovery.
+- Add a firewall editor for recognized OCI iptables and active UFW: view rules and add source-scoped TCP/UDP or HTTP/HTTPS allows, preserving earlier protective rules and provider policy. Native/custom policies remain manual; no cloud API mutation.
+- Preserve existing raw persistence files by rule rather than transient runtime snapshots, validate with restore --test and inspect recovery snapshots. Missing persistence or family evidence remains REVIEW.
+- Add masked and classic Telegram input, private 0600 credential file option, bounded invalid-input attempts and safe cancellation. Keep getMe and test-message verification.
+- Group main menu into hardening, maintenance and inspection; add targeted network, Telegram and saved-report entry points. Windows --version/--help no longer require Linux-only imports.
+- 143 isolated regression tests (25 additional); actual pseudo-terminal paste test. Live VPS firewall/socket/reboot acceptance and new CI pending.
+
 ## v4.2.4 — verification-first integration candidate
 
 - Compare the user-supplied Bash 2.0/3.1 enhanced versions against v4.2.3; document feature differences and intentional non-porting in COMPARISON.md.

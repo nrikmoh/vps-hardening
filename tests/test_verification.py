@@ -100,7 +100,7 @@ class VerificationContractTests(Base):
 class EffectiveConfigurationTests(Base):
     def test_telegram_failed_message_does_not_save_new_credentials(self):
         runner=mock.Mock()
-        with mock.patch.object(h.TelegramConfig,"load",return_value=None),mock.patch.object(h.TelegramConfig,"save") as save,mock.patch.object(h.TelegramNotifier,"verify_token",return_value=True),mock.patch.object(h.TelegramNotifier,"test",return_value=False),mock.patch.object(h,"prompt_yes_no",return_value=True),mock.patch.object(h,"hidden_input",side_effect=["123:"+("a"*35),"12345"]),contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(h.TelegramConfig,"load",return_value=None),mock.patch.object(h.TelegramConfig,"save") as save,mock.patch.object(h.TelegramNotifier,"verify_token",return_value=True),mock.patch.object(h.TelegramNotifier,"test",return_value=False),mock.patch.object(h,"prompt_yes_no",return_value=True),mock.patch.object(h,"telegram_credentials",return_value=("123:"+("a"*35),"12345")),contextlib.redirect_stdout(io.StringIO()):
             out=h.setup_telegram(runner,h.RunOptions(),h.SystemInfo(hostname="test",primary_ip="192.0.2.1"))
         self.assertEqual(out.state,"FAILED");save.assert_not_called()
 

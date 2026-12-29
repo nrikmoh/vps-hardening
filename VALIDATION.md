@@ -1,3 +1,16 @@
+# v4.2.5 additional acceptance gates
+
+Local regression results: 143 tests passed (25 new). A real pseudo-terminal test confirms masked bracketed paste, explicit Enter submission and terminal state restoration. Firewall and systemd tests use isolated fixtures, not a live VPS.
+
+On a recoverable disposable OCI Ubuntu 24.04 host, then Ubuntu/Debian images from other providers:
+- Verify alternative key-based SSH and sudo, run menu 9 → 1 and decline once (no mutation). Accept the next attempt, observe old/new sockets, inspect IPv4 and IPv6 INPUT rule priority, and perform independent external checks. Test both a lingering verified ssh.socket and a foreign process on the old port. Unknown ownership must not be stopped.
+- Validate a raw iptables rule with existing rules.v4/v6, a missing persistence file, and a UFW deny/allow path. Check default policies, Fail2ban jumps, OCI rules, SSH access and service connectivity. Re-run after reboot and audit. No false VERIFIED if missing family, persistence or external evidence.
+- Force new-login failure and check timer recovery from a separate provider console; compare pre/post rules and SSH config. Repeat with user cancellation and timeout. No production host as initial acceptance test.
+- Enter/paste a disposable Telegram bot token in your actual terminal, test bad format and Esc, test private credential file, verify message acceptance and secure configuration, and confirm skipped Telegram allows subsequent modules to run. Rotate/revoke test tokens when finished.
+- Confirm new GitHub Actions matrix succeeds; attach sanitized local/remote test evidence, never actual credentials.
+
+---
+
 # Validation and portfolio evidence
 
 The tests in TEST-RESULTS.txt are local regression evidence, not cloud-provider qualification. v4.2.0 RC1 passed all six GitHub Actions checks and a user-reported OCI Ubuntu 24.04 x86_64 Balanced trial completed with a raw-firewall REVIEW. The v4.2.1 live menu and services were subsequently exercised on OCI; see OCI-VALIDATION.md. The user reported six successful v4.2.2 PR #3 CI checks. The v4.2.4 candidate and v4.2.2's new account/cleanup mutation paths have not been live-tested. All acceptance tests below are pending and must be performed on isolated, authorized cloud VMs. Publish real results, including failures, rather than claiming compatibility simply because a provider can be detected.

@@ -57,3 +57,7 @@ A run can contain VERIFIED local modules while exiting 4 due to unrelated remain
 ## Limitations and validation gates
 
 The five new mutation modules are lab-only and not selected by default profiles. The 118 tests are isolated local regressions using fixtures and temporary files, not live cloud evidence. Actual OCI x86_64 and Ampere ARM64 testing, rollback fault-injection, reboots, login and peer tests, package availability and other providers remain release gates. See VALIDATION.md for a reproducible test plan.
+
+## v4.2.5 follow-up
+
+The verification-first v4.2.4 integration is retained. The next candidate adds explicitly confirmed old-port retirement, guarded OpenSSH repair, supported host firewall configuration and secure masked Telegram input. See README and VALIDATION for scope and pending acceptance.
