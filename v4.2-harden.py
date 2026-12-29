@@ -33,6 +33,7 @@ except ImportError:
 import uuid
 import getpass
 import hashlib
+import html
 import select
 try:
     import termios
@@ -65,7 +66,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.3.0"
+SCRIPT_VERSION = "4.3.1"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -188,7 +189,7 @@ def checked_result(name: str, result: ModuleOutcome, seconds: float) -> dict:
         if any(c.get("status") in ("REVIEW","FAILED","UNKNOWN") for c in result.checks):
             state="REVIEW"
     return {"module":name,"status":result.status,"state":state,
-            "verification":result.checks,"seconds":round(seconds,2)}
+            "verification":result.checks,"purpose":CONTROL_PURPOSE.get(name,""),"seconds":round(seconds,2)}
 
 
 def show_module_result(result: dict, detailed: bool = True) -> None:
@@ -197,6 +198,51 @@ def show_module_result(result: dict, detailed: bool = True) -> None:
     state=result.get("state","REVIEW")
     colour=Colour.GREEN if state in ("VERIFIED","PRESERVED") else Colour.RED if state=="FAILED" else Colour.YELLOW if state=="REVIEW" else Colour.CYAN
     print(c(f"  [{state}]",colour)+f" {result['module']}: {result['status']}")
+    if not detailed and state in ("VERIFIED","PRESERVED"):
+        check=next((x for x in result.get("verification",[]) if x.get("status")=="VERIFIED"),None)
+        if check: print("    Evidence: "+check["control"]+" — "+check["detail"])
+    explanation=CONTROL_PURPOSE.get(result["module"])
+    if explanation:
+        wording="Why verified controls matter" if state=="VERIFIED" else "Why this control matters"
+        print("    "+wording+": "+explanation)
+        if state not in ("VERIFIED","PRESERVED"):
+            print("    Not confirmed as implemented in this run; see the status above.")
+
+
+# Short post-result explanations describe intended benefit, not an unobserved guarantee.
+CONTROL_PURPOSE = {
+    "ssh": "Key-based access reduces remote password guessing; a custom port is not authentication.",
+    "firewall": "Limits inbound network access to explicitly permitted traffic; cloud rules are separate.",
+    "ssh-cleanup": "Removes an unnecessary SSH listener or legacy allow rule; external checks still matter.",
+    "personalize": "Separates a named administrator from default accounts and limits who can sign in remotely.",
+    "sysctl": "Reduces selected kernel and network abuse paths without changing cloud routing.",
+    "shared-memory": "Restricts execution and special files on shared memory; some applications need different flags.",
+    "temporary-mounts": "Restricts executable and privileged files in existing temporary mounts.",
+    "unused-protocols": "Reduces exposure to unused protocol modules without unloading active ones.",
+    "core-limits": "Reduces sensitive process memory being written into core dump files.",
+    "sudo-policy": "Reduces the window in which cached sudo credentials grant elevated access.",
+    "legacy-review": "Highlights advanced controls that need workload-specific review.",
+    "fail2ban": "Temporarily bans sources triggering repeated failed SSH authentication; it is not a firewall replacement.",
+    "updates": "Schedules security patches to reduce exposure to known vulnerabilities; reboot needs separate review.",
+    "apparmor": "Confinement profiles limit what covered applications can access, even if compromised.",
+    "telegram": "Delivers security notifications to a verified private chat; never send secrets.",
+    "crowdsec": "Analyzes supported logs for malicious behavior; enforcement requires independent verification.",
+    "livepatch": "Can reduce downtime for supported kernel security fixes; this entry is guidance only.",
+    "wireguard": "Encrypts VPN traffic between configured peers; verify routing and handshakes.",
+    "fwknop": "Can restrict exposure with single-packet authorization; this entry does not enable it.",
+    "totp": "Requires a time-based code as well as the SSH key; a stolen key alone should not grant access.",
+    "luks": "Encrypts the selected lab volume at rest; losing the recovery key can permanently lock data.",
+    "auditd": "Records selected security events for investigation; configured rules determine coverage.",
+    "rootkit": "Looks for known suspicious indicators; a clean result does not prove absence of malware.",
+    "remote-syslog": "Central log retention can aid investigation; this entry only prepares guidance/configuration.",
+    "lynis": "Identifies hardening gaps; suggestions are not a compliance certification.",
+    "geoip": "Highlights source filtering considerations; this entry does not activate blocking.",
+    "secrets": "Encryption tools protect selected secrets at rest; keys require separate protection.",
+    "docker": "Reviews container configuration and limits logs or exposure where supported.",
+    "openscap": "Checks selected policy rules; results do not certify compliance.",
+    "health": "Summarizes observed resource and security signals to highlight issues requiring attention.",
+    "aide": "Compares files against a trusted baseline to detect unexpected changes.",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +289,7 @@ def parse_args(argv: Sequence[str]) -> RunOptions:
     mode.add_argument("--health-report", action="store_true", help="Read-only health and security snapshot (sudo; no Telegram transmission)")
     mode.add_argument("--health-send", action="store_true", help="Send a health snapshot to the configured private Telegram chat (sudo)")
     mode.add_argument("--rotate-totp", action="store_true", help="Replace exposed TOTP enrollment while an unaffected recovery administrator is available")
-    mode.add_argument("--retire-default-account", dest="retirement_wizard", action="store_true", help="Guide the safe staged Ubuntu account retirement")
+    mode.add_argument("--retire-default-account", dest="retirement_wizard", action="store_true", help="Retire the default Ubuntu account in one verified workflow")
     mode.add_argument("--beginner-guide", action="store_true", help="Print beginner instructions without changing the host")
     parser.add_argument("--provider", choices=["auto"] + [p.value for p in Provider], default="auto",
                         help="Override provider detection (guidance only)")
@@ -2929,7 +2975,7 @@ def create_personal_admin(runner: CommandRunner, port: str) -> ModuleOutcome:
         log().warn_ui("New account created but access not verified; original account retained. Use console to troubleshoot.")
         return outcome("created / independent login pending","REVIEW",evidence("Local account and public key","New account, sudo group and selected fingerprint verified"),evidence("Independent login","Not confirmed; original administrator retained","REVIEW"))
     log().ok("Personal administrator login and sudo confirmed; original account retained.")
-    print("  To retire ubuntu: activate TOTP for the replacement account first, then use --modules personalize option 4 (sole-admin SSH), 2 (expire), and 3 only after reboot verification.")
+    print("  To retire ubuntu: verify the personal admin and run --retire-default-account from that account.")
     return outcome("personal administrator verified by operator","VERIFIED",
                    evidence("Local account","New local non-root account and sudo membership verified"),
                    evidence("Public key","Installed fingerprint verified; private key never copied"),
@@ -3052,14 +3098,15 @@ def retire_ubuntu(runner: CommandRunner, opts: RunOptions, info: SystemInfo, por
 
 
 def personalize_vps(runner: CommandRunner, opts: RunOptions, info: SystemInfo, port: str) -> ModuleOutcome:
+    if opts.retirement_wizard: return retirement_wizard(runner,opts,info,port)
     log().section("VPS personalization — local administrator accounts")
     print("  1. Create a personal sudo user with SSH public key and local password")
-    print("  2. Expire ubuntu after verified exclusive MFA access (reversible; separate run)")
-    print("  3. Remove expired ubuntu after reboot checks (retains home/files)")
+    print("  5. Retire Ubuntu in one guided run (recommended after MFA)")
+    print("  Advanced / staged alternatives:")
+    print("  2. Advanced: expire ubuntu only (reversible)")
+    print("  3. Advanced: remove expired ubuntu after reboot checks")
     print("  4. Finalize personal administrator: permit ONLY this MFA account via SSH")
-    print("  5. Guided retirement — resume next safe step")
     print("  0. Back / skip")
-    if opts.retirement_wizard: return retirement_wizard(runner,opts,info,port)
     choice=selection_prompt("Personalization choice",("0","1","2","3","4","5"),"0")
     if choice=="5": return retirement_wizard(runner,opts,info,port)
     if choice=="1": return create_personal_admin(runner,port)
@@ -4147,6 +4194,22 @@ def setup_rootkit_scanners(runner: CommandRunner, opts: RunOptions,
     # Preserve existing rkhunter configuration and trusted baseline.
     config_check=runner.run(["rkhunter","--config-check"],check=False)
     if not config_check.ok:
+        diagnostic=config_check.stdout+"\n"+config_check.stderr
+        if ('Invalid WEB_CMD configuration option: Relative pathname: "/bin/false"' in diagnostic
+                and RKHUNTER_CONF.is_file() and not RKHUNTER_CONF.is_symlink()):
+            verify_root_config(RKHUNTER_CONF)
+            original=RKHUNTER_CONF.read_text()
+            corrected,count=re.subn(r'(?m)^WEB_CMD="/bin/false"[ \t]*$',"WEB_CMD=/bin/false",original)
+            if count==1:
+                atomic_write(RKHUNTER_CONF,corrected)
+                retry=runner.run(["rkhunter","--config-check"],check=False)
+                if retry.ok:
+                    config_check=retry
+                    log().ok("Corrected known WEB_CMD quoting issue; web update restriction retained.")
+                else:
+                    atomic_write(RKHUNTER_CONF,original)
+                    config_check=retry
+    if not config_check.ok:
         # Keep raw diagnostics private; package configuration can contain
         # proxy details. Do not change update security or refresh trust baseline.
         report=backup().session_dir/"rkhunter-config-check.txt"
@@ -4617,6 +4680,9 @@ def setup_secrets(runner: CommandRunner, opts: RunOptions,
         log().info_ui("Secrets management skipped.")
         return outcome("skipped / secrets setup declined","SKIPPED")
 
+    if not runner.exists("sops") and not runner.run(["apt-cache","show","sops"],check=False).ok:
+        return outcome("optional SOPS package unavailable in configured repositories / skipped","SKIPPED",
+                       evidence("SOPS","Use a verified distro package or signed upstream release; no unverified download or key generation","MANUAL"))
     install_age(runner)
     install_sops(runner)
 
@@ -4991,7 +5057,7 @@ MODULES = {
     "ssh": "Validate and harden effective SSH settings; verify independent login",
     "firewall": "Inspect and configure supported OCI iptables / UFW; preserve other rules",
     "ssh-cleanup": "Explicitly retire an old SSH port and verify host firewall, fresh login and external test",
-    "personalize": "Create local sudo admin, finalize exclusive verified MFA SSH access, and retire default Ubuntu user in stages",
+    "personalize": "Create a personal sudo admin or safely remove the default Ubuntu account in one guided run",
     "sysctl": "Apply portable kernel settings (no cloud routing changes)",
     "shared-memory": "Optional existing /dev/shm tmpfs protection with live verification",
     "temporary-mounts": "Optional existing /tmp and /var/tmp tmpfs protection; never create mounts",
@@ -5051,7 +5117,7 @@ BEGINNER_MODULES = {
     "ssh": "Protect remote login. Keep your current port unless necessary; confirm a second key-based sudo login before disabling passwords or root access.",
     "firewall": "Inspect existing rules or add TCP/UDP allows for selected sources. Preserve OCI rules; cloud firewall and host firewall are separate.",
     "ssh-cleanup": "Close a previous SSH port with explicit confirmation, a verified alternative login and timed recovery. Inspect both IP families and separately test outside the VPS.",
-    "personalize": "Create a personal local sudo user; reuse a validated selected existing public key (or keep an existing account's keys) and set a strong sudo password. Keep remote password login disabled. After TOTP succeeds, option 4 restricts SSH to the verified personal admin; option 2 expires ubuntu; option 3 requires a later boot and verified recovery before removal. Only standalone runs from the new account.",
+    "personalize": "Create a personal local sudo user; reuse a validated selected existing public key (or keep an existing account's keys) and set a strong sudo password. Keep remote password login disabled. Once the personal account has verified MFA, run option 5 to remove Ubuntu in one guarded workflow. Advanced staged options remain available; never remove your current account.",
     "sysctl": "Apply conservative Linux kernel protection settings; no provider routing changes.",
     "shared-memory": "Protect an existing /dev/shm tmpfs with nodev, nosuid and noexec. Some programs require execution there. Verify live flags and existing fstab only.",
     "temporary-mounts": "Protect only existing separate tmpfs /tmp or /var/tmp; never create a mount or hide files. Application compatibility must be checked.",
@@ -5095,9 +5161,9 @@ def print_beginner_guide(info: Optional[SystemInfo] = None) -> None:
     print("  8. Each selected module prints VERIFIED, PRESERVED, REVIEW, SKIPPED, MANUAL or FAILED plus observed checks. OPERATOR identifies your independent confirmation. VERIFIED is scoped to those checks, not compliance. An exit code 4 means corrective review required.")
     print("  9. Check saved state with: sudo python3 v4.2-harden.py --status")
     print("  10. Read-only inspection: python3 v4.2-harden.py --dry-run; sudo python3 v4.2-harden.py --audit-only")
-    print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, complete TOTP, then finalize sole-admin SSH access (4), expire ubuntu (2), and after verified reboot remove it (3). Never retire your current account.")
+    print("  11. Personalize via --modules personalize: create a new local sudo administrator using a selected existing eligible public key or a supplied public key and local password, verify a second login, complete TOTP, then use --retire-default-account from the personal administrator. Never retire your current account.")
     print("  12. The previous SSH port must stop listening before a migration commits. Menu 9 offers guarded port retirement and firewall editing; verify a fresh login and both ports from another computer. Cloud edits remain manual.")
-    print("  13. After MFA, run --retire-default-account from the personal admin; each run advances one safe step.")
+    print("  13. After MFA, run --retire-default-account from the personal admin; one guided run retains existing MFA and removes Ubuntu after verification.")
     print("  14. Set up a private Telegram bot, then --modules health; use --health-report for a read-only preview.")
     print("  Package installs, external cloud changes and workload state are not fully reversible by the script's config backups.")
     if info is not None:
@@ -5164,7 +5230,7 @@ def interactive_plan(opts: RunOptions) -> bool:
         _DRY_RUN = previous
     security_banner()
     print(f"  {provider_guide(info)[0]}  ·  {info.os_pretty_name}  ·  {info.arch}")
-    mfa="managed policy" if managed_mfa_user() else "not verified"
+    mfa="managed policy" if managed_mfa_user(include_default=True) else "not verified"
     daily="not configured"
     if HEALTH_TIMER.is_file():
         read=ReadOnlyRunner()
@@ -5273,8 +5339,8 @@ def audit_posture(runner: CommandRunner, info: SystemInfo) -> list[dict]:
     values = dict(line.split(None, 1) for line in cfg.splitlines() if len(line.split(None, 1)) == 2)
     for field, accepted, name in (
         ("passwordauthentication", {"no"}, "SSH password authentication"),
-        ("permitrootlogin", {"no"}, "SSH root login disabled"),
-        ("kbdinteractiveauthentication", {"no"}, "SSH keyboard-interactive disabled"),
+        ("permitrootlogin", {"no"}, "SSH direct root login (expected no)"),
+        ("kbdinteractiveauthentication", {"no"}, "SSH global keyboard-interactive (expected no; per-user MFA may require yes)"),
         ("pubkeyauthentication", {"yes"}, "SSH public-key authentication"),
         ("permitemptypasswords", {"no"}, "SSH empty passwords"),
     ):
@@ -5411,6 +5477,8 @@ def emit_report(report: dict, opts: RunOptions) -> None:
             print(f"  [{result.get('state','REVIEW')}] {result['module']}: {result['status']} ({result['seconds']:.1f}s)")
             for check in result.get("verification",[]):
                 print(f"      [{check['status']}] {check['control']}: {check['detail']}")
+            purpose=result.get("purpose") or CONTROL_PURPOSE.get(result["module"])
+            if purpose: print("      Why it matters: "+purpose)
         counts={}
         for result in report["results"]:
             key=result.get("state","REVIEW")
@@ -6086,7 +6154,7 @@ def require_managed_totp(runner,account,port):
     verify_managed_ssh_listeners(runner,cfg,ssh_activation_mode(runner))
 
 
-def finalize_single_admin(runner,opts,info,port):
+def finalize_single_admin(runner,opts,info,port,*,prechecked=False):
     global _NETWORK_GUARD
     log().section("Finalize sole personal SSH administrator")
     if opts.modules!="personalize":
@@ -6112,11 +6180,11 @@ def finalize_single_admin(runner,opts,info,port):
     print("  SSH port, firewall and cloud policies remain unchanged. Review any SSH-based automation first.")
     print("  You MUST have a tested serial console login as the personal administrator with local password and sudo.")
     print("  A console that only works via ubuntu is not sufficient. Keep this console, a verified snapshot and recovery codes ready.")
-    if not prompt_yes_no("Have you tested that personal console login and sudo, and made a recoverable snapshot independent of ubuntu?",default=False):
+    if not prechecked and not prompt_yes_no("Have you tested that personal console login and sudo, and made a recoverable snapshot independent of ubuntu?",default=False):
         return outcome("skipped / console and snapshot not verified","SKIPPED")
-    if not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code"):
+    if not prechecked and not mfa_login_check(caller,port,"SSH key PLUS fresh authenticator code"):
         return outcome("skipped / personal MFA login and sudo not verified","SKIPPED")
-    if not prompt_yes_no("Allow only this personal administrator over SSH (blocks other SSH users and automation)?",default=False):
+    if not prechecked and not prompt_yes_no("Allow only this personal administrator over SSH (blocks other SSH users and automation)?",default=False):
         return outcome("skipped / exclusive access declined","SKIPPED")
     bm=backup()
     guard=NetworkGuard(runner,bm,auth_only=True)
@@ -6160,7 +6228,7 @@ def finalize_single_admin(runner,opts,info,port):
     finally:
         _NETWORK_GUARD=None
     print("  Personal MFA administrator is now the only allowed SSH account. Existing ubuntu sessions are not killed.")
-    print("  Close ubuntu sessions; choose personalization option 2 to expire it. Verify reboot before option 3 removes it.")
+    print("  Ubuntu SSH is blocked. Close its sessions before removing the account.")
     return outcome("sole personal MFA administrator allowed via SSH; old account retained for staged removal","VERIFIED",
                    evidence("Exclusive SSH policy","Exact managed AllowUsers entry; effective key plus TOTP checked"),
                    evidence("Independent login and sudo","Selected administrator confirmed after reload","OPERATOR"),
@@ -6260,6 +6328,14 @@ def setup_totp(runner,opts,info,port,notifier):
         return outcome("existing sole administrator MFA policy and fresh login verified","PRESERVED",
                        evidence("Effective MFA and access policy","Only selected administrator permitted via SSH; key plus PAM code required"),
                        evidence("Independent MFA login and sudo","Confirmed by operator","OPERATOR"))
+    if ssh_existing:
+        require_managed_totp(runner,target,port)
+        print("  Existing verified MFA enrollment retained; no regeneration or recovery-account prompt.")
+        if not mfa_login_check(target.pw_name,port,"existing SSH key PLUS fresh authenticator code"):
+            return outcome("existing MFA login not independently confirmed","REVIEW")
+        return outcome("existing personal MFA retained and independently verified","PRESERVED",
+                       evidence("MFA policy","Managed key plus TOTP and owner-only enrollment verified"),
+                       evidence("Independent MFA login","Confirmed by operator","OPERATOR"))
     fallback=choose_totp_account(runner,"Different unaffected recovery administrator",invoking if invoking and mfa_username(invoking) and invoking!=target.pw_name else None)
     if target.pw_name==fallback.pw_name:
         raise HardeningError("TOTP recovery administrator must be a different account")
@@ -6337,7 +6413,7 @@ def setup_totp(runner,opts,info,port,notifier):
         raise
     finally:
         _NETWORK_GUARD=None
-    print("  To retire the default admin: connect as the selected MFA administrator, test serial-console password/sudo, then run --modules personalize and choose 4. Expiry and deletion remain separate.")
+    print("  To retire the default admin: connect as the personal MFA administrator, test serial-console password/sudo, then run --retire-default-account.")
     return outcome("per-user SSH key + TOTP enforced; independent recovery access verified","VERIFIED",
         evidence("Enrollment","Owner-only TOTP file verified; existing secret retained if present"),
         evidence("PAM credential preflight","Isolated fresh-handle setcred succeeded for both selected and recovery accounts; no OTP used"),
@@ -6474,14 +6550,14 @@ def health_resources(runner):
     return rows
 
 
-def managed_mfa_user():
+def managed_mfa_user(include_default=False):
     """Return the exact, verified managed policy target or None; never read OTP secrets."""
     try:
         verify_root_config(SSH_CONFIG_MAIN)
         content=SSH_CONFIG_MAIN.read_text()
         if TOTP_START not in content: return None
         matches=re.findall(r"(?m)^"+re.escape(TOTP_START)+r"\nMatch User ([a-z_][a-z0-9_-]{0,31})\n",content)
-        if len(matches)!=1 or not valid_personal_username(matches[0]): return None
+        if len(matches)!=1 or not (valid_personal_username(matches[0]) or (include_default and matches[0]=="ubuntu")): return None
         _,_,existing=read_totp_configuration(matches[0])
         return matches[0] if existing and local_account(matches[0]) else None
     except (HardeningError,OSError,ValueError): return None
@@ -6526,7 +6602,7 @@ def health_access(runner,info):
                 expiry=old_account_expiry("ubuntu")
                 expired=bool(expiry and int(expiry)<=int(time.time()//86400))
                 add("Default Ubuntu account","REVIEW" if expired else "WARN",
-                    "Expired; removal/reboot task pending" if expired else "Present, not expired; verify retirement workflow")
+                    "Expired; account removal pending" if expired else "Present, not expired; verify retirement workflow")
     except (HardeningError,OSError,ValueError,AttributeError): add("Account access","UNKNOWN","Could not fully inspect; review locally")
     return rows
 
@@ -6555,7 +6631,10 @@ def health_audit_groups(runner,info):
         passed=sum(x["status"]=="PASS" for x in selected)
         unknown=sum(x["status"]=="UNKNOWN" for x in selected)
         review=len(selected)-passed-unknown
-        status="REVIEW" if review else "UNKNOWN" if unknown else "OK"
+        certain_insecure = control=="SSH baseline" and any(
+            x["control"] in ("SSH password authentication","SSH direct root login (expected no)")
+            and x["detail"]=="yes" for x in selected)
+        status="CRITICAL" if certain_insecure else "REVIEW" if review else "UNKNOWN" if unknown else "OK"
         rows.append(health_row("Security",control,status,f"{passed}/{len(selected)} observed checks pass; {review} review, {unknown} unknown"))
     rows.append(health_row("Security","Cloud firewall / IAM","REVIEW","Provider control plane not accessed; inspect manually"))
     return rows
@@ -6752,18 +6831,108 @@ def collect_health_report(runner=None):
             "provider":info.provider.value,"rows":rows}
 
 
-def render_health_report(report):
+HEALTH_SIGNAL = {"OK":"🟢","WARN":"🟠","CRITICAL":"🔴","REVIEW":"🟠","UNKNOWN":"🟠","INFO":"⚪"}
+HEALTH_PRIORITY = {"CRITICAL":0,"WARN":1,"REVIEW":2,"UNKNOWN":3,"OK":4,"INFO":5}
+HEALTH_ACTION = {
+    "RAM":"Review memory pressure and running workloads.",
+    "Swap":"Review sustained swap usage and memory pressure.",
+    "Load":"Review running workload and CPU saturation.",
+    "Local disk":"Review disk usage; free space safely.",
+    "Local inodes":"Review inode usage and small-file accumulation.",
+    "Disk":"Review disk usage; free space safely.",
+    "Disk inodes":"Review inode usage and small-file accumulation.",
+    "Failed systemd units":"Inspect failed services locally.",
+    "Clock":"Restore time synchronization; TOTP depends on accurate time.",
+    "Reboot":"Plan a maintenance reboot with console recovery.",
+    "Managed MFA":"Review effective key + TOTP and verify a fresh login.",
+    "Exclusive SSH":"Verify sole personal-admin policy; do not disable your recovery access prematurely.",
+    "Default Ubuntu account":"Complete the guarded retirement wizard from your personal admin.",
+    "SSH baseline":"Review SSH configuration, legacy ports and a fresh independent login.",
+    "Host firewall":"Review host rules, IPv4/IPv6 and persistence; test access.",
+    "Cloud firewall / IAM":"Review the provider console; no cloud checks were performed.",
+    "Kernel protections":"Review audit details before changing kernel settings.",
+    "Intrusion protection":"Inspect the configured intrusion-prevention service and rules.",
+    "Automatic updates":"Review the security update policy and pending packages.",
+    "AppArmor":"Review enforcing profiles and workload compatibility.",
+    "Kernel auditing":"Check auditd status, lost events and rule coverage.",
+    "VPN":"Independently test VPN peer handshakes and routes.",
+    "Mount protections":"Check workload compatibility and missing protection flags.",
+    "Container policy":"Review exposed container ports and host rules.",
+    "Cached updates":"Review package updates and refresh metadata during maintenance.",
+    "Package consistency":"Inspect package database errors locally.",
+    "Previous hardening failures":"Review saved outcomes; retry only failed controls.",
+}
+
+
+def health_report_lines(report,*,markup=False):
+    """Render independently balanced lines; never interpolate unescaped HTML."""
     rows=report["rows"]
+    if not isinstance(rows,list): raise ValueError("invalid health rows")
+    for row in rows:
+        if row["status"] not in HEALTH_STATES or row["group"] not in ("Health","Security","Activity","Maintenance"):
+            raise ValueError("invalid health status/group")
+    def esc(value):
+        text=str(value).replace("\r"," ").replace("\n"," ")
+        return html.escape(text,quote=False) if markup else text
+    def bold(value):
+        text=esc(value)
+        return "<b>"+text+"</b>" if markup else text
     counts={s:sum(r["status"]==s for r in rows) for s in HEALTH_STATES}
-    status="CRITICAL" if counts["CRITICAL"] else "ATTENTION" if counts["WARN"] or counts["REVIEW"] or counts["UNKNOWN"] else "OBSERVED OK"
-    lines=[f"VPS GUARD | {status}",f"{report['host']} · {report['provider'].upper()} · {report['timestamp']}",
-           f"{counts['OK']} OK · {counts['WARN']} WARN · {counts['CRITICAL']} CRIT · {counts['REVIEW']} REVIEW · {counts['UNKNOWN']} UNKNOWN"]
-    for group in ("Health","Security","Activity","Maintenance"):
-        lines+=["",group.upper()]
-        for r in rows:
-            if r["group"]==group: lines.append(f"[{r['status']}] {r['control']}: {r['detail']}")
-    lines+=["","Read-only snapshot; no cloud/API access test or full malware scan. UNKNOWN/REVIEW is not a pass."]
-    return "\n".join(lines)
+    attention=counts["WARN"]+counts["REVIEW"]+counts["UNKNOWN"]
+    status="CRITICAL" if counts["CRITICAL"] else "ATTENTION" if attention or not counts["OK"] else "OBSERVED OK"
+    led="🔴" if counts["CRITICAL"] else "🟠" if status=="ATTENTION" else "🟢"
+    lines=[bold("VPS GUARD · DAILY BRIEF")+"  "+led+" "+bold(status),
+           esc(report["host"])+"  ·  "+esc(str(report["provider"]).upper()),
+           esc(report["timestamp"])+"  ·  v"+esc(report.get("version",SCRIPT_VERSION)),
+           "",
+           bold(f"🟢 {counts['OK']} OK   🟠 {attention} attention   🔴 {counts['CRITICAL']} critical"),
+           esc(f"{counts['WARN']} warnings · {counts['REVIEW']} review · {counts['UNKNOWN']} unknown · {counts['INFO']} informational")]
+    actionable=[r for r in rows if r["status"] in ("CRITICAL","WARN","REVIEW","UNKNOWN")]
+    actionable.sort(key=lambda r: HEALTH_PRIORITY[r["status"]])
+    if actionable:
+        lines+=["",bold("PRIORITY ACTIONS")]
+        for row in actionable[:4]:
+            action=HEALTH_ACTION.get(row["control"],"Inspect this finding locally; do not assume an unverified control passed.")
+            lines.append(HEALTH_SIGNAL[row["status"]]+" "+bold(row["control"])+" — "+esc(action))
+        if len(actionable)>4:
+            lines.append(esc(f"+ {len(actionable)-4} additional findings below"))
+    icons={"Health":"📊 SYSTEM HEALTH","Security":"🛡 SECURITY POSTURE","Activity":"📈 LAST 24H / ACTIVITY","Maintenance":"🛠 MAINTENANCE"}
+    for group,label in icons.items():
+        subset=[r for r in rows if r["group"]==group]
+        if not subset: continue
+        lines+=["",bold(label)]
+        for row in sorted(subset,key=lambda r:HEALTH_PRIORITY[r["status"]]):
+            line=HEALTH_SIGNAL[row["status"]]+" "+bold(row["control"])+" · "+esc(row["detail"])+"  ["+esc(row["status"])+"]"
+            if row["control"] in ("RAM","Swap","Local disk","Local inodes") and row["status"] in ("OK","WARN","CRITICAL"):
+                percent=re.search(r"(\d{1,3})%",row["detail"])
+                if percent and 0<=int(percent[1])<=100:
+                    filled=(int(percent[1])+5)//10
+                    line+="  "+("▰"*filled+"▱"*(10-filled))
+            lines.append(line)
+    lines+=["",esc("Read-only observation, not a compliance score or complete malware scan. Cloud, external access and live-login checks remain manual.")]
+    return lines
+
+
+def render_health_report(report):
+    return "\n".join(health_report_lines(report))
+
+
+def health_report_chunks(report):
+    # Telegram HTML parse mode permits bold text but not arbitrary font colors.
+    # Colored emoji make status clear; use UTF-16 units conservatively, and
+    # never split a balanced HTML line or entity across messages.
+    def units(text): return len(text.encode("utf-16-le"))//2
+    chunks=[];current=""
+    for line in health_report_lines(report,markup=True):
+        if units(line)>3500: raise ValueError("health line too long")
+        candidate=current+"\n"+line if current else line
+        if current and units(candidate)>3500:
+            chunks.append(current)
+            current=line
+        else:
+            current=candidate
+    if current: chunks.append(current)
+    return chunks
 
 
 def health_destination_content(cfg):
@@ -6791,17 +6960,11 @@ def health_private_send(cfg,report,runner):
     if not isinstance(chat.result,dict) or str(chat.result.get("id"))!=str(cfg.chat_id) or chat.result.get("type")!="private":
         return False,"private_chat_required"
     # Multiple bounded messages if necessary, never truncate a security finding.
-    text=render_health_report(report)
-    chunks=[];current=""
-    for line in text.splitlines():
-        if len(line)>3600: return False,"invalid_report"
-        if current and len(current)+len(line)+1>3600:
-            chunks.append(current);current=""
-        current=current+"\n"+line if current else line
-    if current: chunks.append(current)
+    try: chunks=health_report_chunks(report)
+    except (ValueError,TypeError,KeyError): return False,"invalid_report"
     for i,part in enumerate(chunks,1):
         prefix=f"({i}/{len(chunks)}) " if len(chunks)>1 else ""
-        result=notifier.api("sendMessage",{"chat_id":cfg.chat_id,"text":prefix+part,"disable_web_page_preview":True})
+        result=notifier.api("sendMessage",{"chat_id":cfg.chat_id,"text":prefix+part,"parse_mode":"HTML","disable_web_page_preview":True})
         if not result.ok: return False,result.category or "invalid_response"
         data=result.result.get("chat") if isinstance(result.result,dict) else None
         if not isinstance(data,dict) or str(data.get("id"))!=str(cfg.chat_id) or data.get("type")!="private":
@@ -6870,7 +7033,7 @@ def setup_health(runner,opts,info,notifier):
     if not cfg or not re.fullmatch(r"[1-9][0-9]{0,19}",cfg.chat_id):
         return outcome("private Telegram setup required first","REVIEW",evidence("Destination","Run --modules telegram and pair a private chat","REVIEW"))
     secure_health_dir(TELEGRAM_CONF_DIR)
-    print("  Daily read-only checks: resources, systemd, SSH/MFA, firewall, updates, logs and scanner history.")
+    print("  Daily color-coded report: priorities, resource usage, security checks, activity and maintenance.")
     print("  Sends only summarized findings to your paired private chat. No tokens, IPs, keys, raw logs or usernames.")
     if not prompt_yes_no("Enable the daily Telegram report?",default=False):
         return outcome("skipped / daily report declined","SKIPPED")
@@ -6986,83 +7149,223 @@ def health_cli(opts):
         return EXIT_PARTIAL
 
 
-# A wizard does not remove the account in the MFA transaction. Each run
-# advances one guarded stage using the proven v4.2.9 retirement functions.
-def retirement_stage(runner,info,port):
-    if info.os_id!="ubuntu":
-        return "unsupported"
-    old=local_account("ubuntu")
-    if old is None: return "done"
-    target=managed_mfa_user()
-    caller=os.environ.get("SUDO_USER","")
-    if not target: return "mfa-needed"
-    if caller!=target: return "switch-user"
-    operator=local_account(target)
-    require_managed_totp(runner,operator,port)
-    if not exclusive_admin_policy(runner,target,port): return "restrict"
-    expiry=old_account_expiry("ubuntu")
-    if not expiry or int(expiry)>int(time.time()//86400): return "expire"
-    if not retirement_reboot_verified(operator,old,expiry):
-        # If expired outside the tool, expiry must be observed and the
-        # checkpoint recorded by stage 2 before deletion is offered.
-        receipt=read_retirement_receipt()
-        if not receipt or not all(receipt.get(k)==v for k,v in {'admin_uid':operator.pw_uid,'old_uid':old.pw_uid,'expiry':expiry}.items()):
-            return "expire"
-        return "reboot"
-    return "remove"
-
-
 def retirement_menu_task(info):
     # Read-only hint only; stage-specific verification happens in the wizard.
-    if info.os_id=="ubuntu" and local_account("ubuntu") is not None and managed_mfa_user():
+    if info.os_id=="ubuntu" and local_account("ubuntu") is not None and managed_mfa_user(include_default=True):
         print(c("  ACTION REQUIRED",Colour.YELLOW)+"  Default Ubuntu account remains. Finish account retirement [13].")
 
 
 def retirement_next_message():
     print(c("\n  NEXT TASK  ·  Secure the remaining SSH access",Colour.YELLOW))
-    print("  Personal MFA is configured. Ubuntu may still accept key-only SSH.")
+    print("  Finish default-account removal from your personal administrator.")
     print("  Log in as your personal administrator, test serial-console password + sudo,")
     print("  then run: sudo python3 v4.2-harden.py --retire-default-account")
-    print("  The wizard first denies old SSH access, then expires and removes Ubuntu in separate verified stages.")
+    print("  One guided run verifies your replacement, retains valid MFA, and retires Ubuntu. No automatic reboot.")
+
+
+def retirement_account_pair(runner,info):
+    """Local-only, no guessing of provider users and no forced logout."""
+    if info.os_id!="ubuntu":
+        raise HardeningError("Account retirement is supported only on Ubuntu")
+    caller=os.environ.get("SUDO_USER","")
+    personal=local_account(caller) if caller and valid_personal_username(caller) else None
+    old=local_account("ubuntu")
+    if old is None:
+        return personal,None
+    if not personal or personal.pw_uid<1000 or old.pw_uid<1000 or personal.pw_uid==old.pw_uid:
+        raise HardeningError("Log in directly as your personal non-root sudo account first")
+    if "sudo" not in runner.run(["id","-nG",caller]).stdout.split():
+        raise HardeningError("Replacement user must be a local sudo administrator")
+    if "usepam yes" not in runner.run(["sshd","-T"]).stdout.splitlines():
+        raise HardeningError("PAM account policy not verified")
+    retirement_no_processes(runner)
+    return personal,old
+
+
+def retirement_no_processes(runner):
+    procs=runner.run(["ps","-u","ubuntu","-o","pid="],check=False)
+    if procs.returncode not in (0,1) or procs.stdout.strip() or procs.stderr.strip():
+        raise HardeningError("Ubuntu still has processes or could not be inspected. Close its sessions and review services; no forced logout.")
+
+
+def transfer_default_mfa(runner,personal,old,port):
+    """Move only exact script-managed default-user MFA to the personal account.
+
+    A separate enrollment is required if absent; a valid existing personal seed
+    is preserved. Never copy the retiring account's secret or weaken MFA.
+    """
+    global _NETWORK_GUARD
+    if old.pw_name!="ubuntu" or not valid_personal_username(personal.pw_name):
+        raise HardeningError("Invalid MFA transfer accounts")
+    user=personal.pw_name
+    require_managed_totp(runner,old,port)
+    verify_no_other_allowusers(user)
+    if single_admin_file().exists() or single_admin_file().is_symlink():
+        raise HardeningError("Existing exclusivity conflict; use console and review")
+    if not mfa_effective(ssh_context_values(runner,user,port),False):
+        raise HardeningError("Personal key-only access before transfer is not verified")
+    if not verify_new_admin(runner,user,port):
+        return outcome("personal access not confirmed; Ubuntu retained","SKIPPED")
+    if not runner.exists("google-authenticator") or not runner.exists("runuser"):
+        raise HardeningError("Authenticator enrollment tool unavailable")
+    if not pam_totp_module_available():
+        raise HardeningError("PAM authenticator module unavailable")
+    if not validate_totp_secret(personal):
+        print("  Ubuntu currently owns MFA. Enroll a NEW private authenticator for your personal user; the old seed is never copied.")
+        if runner.capture(["timedatectl","show","-p","NTPSynchronized","--value"])!="yes":
+            if not prompt_yes_no("Confirm VPS and phone clocks are synchronized?",default=False):
+                return outcome("clock not verified; Ubuntu retained","SKIPPED")
+        if not prompt_yes_no("Create private TOTP enrollment for personal user now?",default=False):
+            return outcome("personal enrollment declined; Ubuntu retained","SKIPPED")
+        runner.run(["runuser","-u",user,"--","google-authenticator","-t","-d","-r","3","-R","30","-w","3","-Q","ansi","-e","5"],capture=False,timeout=300)
+        if not validate_totp_secret(personal):
+            raise HardeningError("Personal authenticator enrollment not verified")
+    else:
+        print("  Existing personal enrollment retained; no secret rotation.")
+    # Old files have already passed exact managed-block validation.
+    old_pam=PAM_SSHD.read_text()
+    old_ssh=SSH_CONFIG_MAIN.read_text()
+    pam_base,_=without_managed_totp(old_pam,totp_pam_block("ubuntu"))
+    ssh_base,_=without_managed_totp(old_ssh,totp_ssh_block("ubuntu"))
+    dropins=[]
+    for path in sorted(SSH_CONFIG_DROPIN_DIR.glob("*.conf")):
+        verify_root_config(path)
+        dropins.append(path.read_text())
+    pam,_=build_totp_pam(pam_base,PAM_COMMON_AUTH.read_text(),user)
+    ssh,_=build_totp_sshd(ssh_base,dropins,user)
+    verify_pam_credential_establishment(runner,user,[user,"ubuntu"])
+    bm=backup()
+    bm.backup_file(PAM_SSHD)
+    guard=NetworkGuard(runner,bm,auth_only=True)
+    try:
+        guard.arm()
+    except BaseException:
+        runner.run(["systemctl","stop",guard.unit+".timer"],check=False)
+        raise
+    try:
+        _NETWORK_GUARD=guard
+        ssh_marker("ssh-config.changed")
+        atomic_write(PAM_SSHD,pam)
+        atomic_write(SSH_CONFIG_MAIN,ssh)
+        # Switch required MFA AND allowlist in the same guarded auth transaction.
+        atomic_write(single_admin_file(),single_admin_content(user),0o644)
+        if not sshd_test(runner) or not exclusive_admin_policy(runner,user,port):
+            raise HardeningError("Personal MFA and exclusive SSH policy did not validate")
+        activate_ssh_configuration(runner,{str(port)},listener_change=False)
+        require_managed_totp(runner,personal,port)
+        if not exclusive_admin_policy(runner,user,port):
+            raise HardeningError("Personal MFA policy not verified after reload")
+        print("  Test key-only ONCE using the known valid personal private key; debug output must show partial publickey success and second-factor refusal.")
+        print(f'    ssh -v -o ControlMaster=no -o ControlPath=none -o IdentitiesOnly=yes -i "<existing-private-key>" -o PreferredAuthentications=publickey -o KbdInteractiveAuthentication=no -p {port} {user}@<VPS-address>')
+        if not prompt_yes_no("Was valid-key-only access refused because MFA is required?",default=False):
+            raise HardeningError("Key-only bypass not ruled out")
+        if not mfa_login_check(user,port,"SSH key PLUS personal authenticator code"):
+            raise HardeningError("Personal MFA login not verified")
+        print("  Test the old ubuntu SSH login ONCE, with its known key. It must be refused.")
+        print(f"    ssh -o ControlMaster=no -o ControlPath=none -o PreferredAuthentications=publickey -p {port} ubuntu@<VPS-address>")
+        if not prompt_yes_no("Was the old Ubuntu SSH login denied?",default=False):
+            raise HardeningError("Default SSH denial not verified")
+        guard.confirm()
+    except BaseException:
+        _NETWORK_GUARD=None
+        try: restored=guard.recover()
+        except Exception: restored=False
+        bm.commit()
+        if not restored:
+            log().err_ui(f"MFA transfer recovery incomplete; use provider console and {guard.path}")
+        raise
+    finally:
+        _NETWORK_GUARD=None
+    return outcome("MFA transferred to personal administrator; exclusive access verified","VERIFIED",
+                   evidence("Personal MFA","Separate owner-only enrollment and effective SSH key plus TOTP observed"),
+                   evidence("Independent login","Key-only refused, fresh personal MFA login confirmed","OPERATOR"))
 
 
 def retirement_wizard(runner,opts,info,port):
     if opts.modules!="personalize":
         raise HardeningError("Account retirement must run alone")
-    log().section("Finish secure access • Ubuntu retirement")
-    stage=retirement_stage(runner,info,port)
-    if stage=="unsupported":
-        return outcome("default account wizard is Ubuntu-only","MANUAL",evidence("Account policy","Other provider/distro default accounts require separate review","MANUAL"))
-    if stage=="done":
+    log().section("Retire default Ubuntu account • one guided run")
+    if info.os_id!="ubuntu":
+        return outcome("Ubuntu-only account retirement","MANUAL",evidence("Account policy","Other distro/provider users require manual review","MANUAL"))
+    if local_account("ubuntu") is None:
         return outcome("default Ubuntu account absent","PRESERVED",evidence("Default account","Local ubuntu account absent"))
-    if stage=="mfa-needed":
-        print("  First complete the personal administrator's SSH key + TOTP enrollment.")
-        return outcome("personal MFA required first","REVIEW",evidence("Next step","Run --modules totp and verify both factors","REVIEW"))
-    if stage=="switch-user":
-        print("  You must start the wizard while logged in directly as the personal MFA administrator.")
-        retirement_next_message()
-        return outcome("replacement login required","REVIEW",evidence("Next step","Reconnect as the personal MFA administrator","REVIEW"))
-    if stage=="reboot":
-        print("  Step 2 complete: Ubuntu expired. Reboot manually with verified console access.")
-        print("  Test new MFA login, sudo, console and services after reboot, then rerun this wizard.")
-        return outcome("waiting for verified post-expiry reboot","REVIEW",evidence("Next step","Reboot with tested recovery path; rerun wizard","REVIEW"))
-    labels={"restrict":"Step 1/3 — Block all SSH except the personal MFA administrator",
-            "expire":"Step 2/3 — Expire Ubuntu (reversible, retains files)",
-            "remove":"Step 3/3 — Remove expired Ubuntu account after reboot (retains files)"}
-    print("  "+labels[stage])
-    if stage=="expire":
-        print("  Close remaining Ubuntu sessions first. Never force logout or remove an account running services.")
-    if not prompt_yes_no("Continue with this step?",default=False):
-        return outcome("skipped / retirement task declined","SKIPPED")
-    if stage=="restrict":
-        if not prompt_yes_no("Are your TOTP seed and recovery codes private (replace them first if ever shared)?",default=False):
-            print("  Keep recovery access; use --rotate-totp before retiring Ubuntu.")
-            return outcome("skipped / authenticator privacy not confirmed","SKIPPED")
-        result=finalize_single_admin(runner,opts,info,port)
-        if result.state in ("VERIFIED","PRESERVED"):
-            print("  NEXT: Close Ubuntu sessions and rerun --retire-default-account from the personal MFA account.")
-        return result
-    return retire_ubuntu(runner,opts,info,port,delete=stage=="remove")
+    personal,old=retirement_account_pair(runner,info)
+    target=managed_mfa_user(include_default=True)
+    if target==personal.pw_name:
+        require_managed_totp(runner,personal,port)
+        print("  Personal SSH key + TOTP is already configured. Existing enrollment retained; no rotation.")
+    elif target=="ubuntu":
+        print("  Only Ubuntu has managed MFA. Transfer MFA to the personal account before deletion, with timed recovery.")
+    else:
+        return outcome("personal MFA or supported default MFA transfer required first","REVIEW",evidence("MFA","No matching supported managed MFA policy; enroll personal admin or review custom policy via console","REVIEW"))
+    print("  One run: permit ONLY the personal MFA administrator over SSH (including automation restrictions), expire/remove Ubuntu; keep its files. No automatic reboot.")
+    if (target==personal.pw_name or validate_totp_secret(personal)) and not prompt_yes_no("Are existing personal TOTP credentials private (never shared)?",default=False):
+        return outcome("retirement paused / private personal enrollment required","SKIPPED")
+    if not prompt_yes_no("Tested PERSONAL serial-console local password + sudo, and verified recoverable snapshot independent of Ubuntu?",default=False):
+        return outcome("retirement paused / recovery not confirmed","SKIPPED")
+    if not prompt_yes_no("Reviewed cloud-init, sudoers, jobs, services, files/UID reuse and SSH automation dependencies?",default=False):
+        return outcome("retirement paused / dependency review not confirmed","SKIPPED")
+    if prompt_input("Type REMOVE ubuntu to confirm irreversible account removal (home retained)")!="REMOVE ubuntu":
+        return outcome("skipped / deletion not confirmed","SKIPPED")
+    if target=="ubuntu":
+        # Fresh enrollment only if existing protected personal enrollment is absent.
+        access=transfer_default_mfa(runner,personal,old,port)
+    elif not exclusive_admin_policy(runner,personal.pw_name,port):
+        if not mfa_login_check(personal.pw_name,port,"existing SSH key PLUS fresh authenticator code"):
+            return outcome("retirement paused / personal MFA login not confirmed","REVIEW")
+        access=finalize_single_admin(runner,opts,info,port,prechecked=True)
+    else:
+        if not mfa_login_check(personal.pw_name,port,"existing SSH key PLUS fresh authenticator code"):
+            return outcome("retirement paused / personal MFA login not confirmed","REVIEW")
+        access=outcome("sole personal access already active","PRESERVED")
+    if access.state not in ("VERIFIED","PRESERVED"):
+        return access
+    # Re-check identities, processes and effective SSH immediately before irreversible mutation.
+    now_personal,now_old=retirement_account_pair(runner,info)
+    if not now_old or now_personal.pw_uid!=personal.pw_uid or now_old.pw_uid!=old.pw_uid:
+        raise HardeningError("Account identity changed during retirement; no removal performed")
+    require_managed_totp(runner,now_personal,port)
+    if not exclusive_admin_policy(runner,personal.pw_name,port):
+        raise HardeningError("Personal exclusive SSH not verified; Ubuntu retained")
+    # Auth checkpoint is permanent before touching the account DB. A failed deletion
+    # must never restore an AllowUsers policy for the now-retired identity.
+    backup().commit()
+    expiry=old_account_expiry("ubuntu")
+    if not expiry or int(expiry)>int(time.time()//86400):
+        runner.run(["chage","-E","1","ubuntu"])
+        if old_account_expiry("ubuntu")!="1":
+            raise HardeningError("Default account expiration not verified; no deletion")
+    print("  [VERIFIED] Ubuntu expired: its login is disabled, and the personal MFA account remains allowed.")
+    retirement_no_processes(runner)
+    if not mfa_login_check(personal.pw_name,port,"SSH key PLUS fresh code after Ubuntu expiry"):
+        return outcome("Ubuntu expired, retained / personal MFA recheck pending","REVIEW",
+                       evidence("Default account","Expired, not deleted; use verified personal console","REVIEW"))
+    retirement_no_processes(runner)
+    if not exclusive_admin_policy(runner,personal.pw_name,port):
+        raise HardeningError("Exclusive SSH policy changed; no deletion")
+    if not local_account("ubuntu") or local_account("ubuntu").pw_uid!=old.pw_uid:
+        raise HardeningError("Default account identity changed; no deletion")
+    deletion=runner.run(["userdel","ubuntu"],check=False)
+    lookup=runner.run(["getent","passwd","ubuntu"],check=False)
+    removed=local_account("ubuntu") is None and lookup.returncode==2 and not lookup.stdout.strip() and not lookup.stderr.strip()
+    if not removed:
+        return outcome("Ubuntu removal unconfirmed; account may remain expired","REVIEW",
+                       evidence("Default account","Account removal not verified; inspect locally","REVIEW"))
+    if not deletion.ok:
+        return outcome("Ubuntu absent but userdel returned nonzero; review dependencies","REVIEW",
+                       evidence("Default account","Absent in local and NSS lookup; deletion returned nonzero","REVIEW"))
+    # Never misreport a failed post-delete test as rollback; account is already gone.
+    try:
+        require_managed_totp(runner,personal,port)
+        confirmed=exclusive_admin_policy(runner,personal.pw_name,port) and mfa_login_check(personal.pw_name,port,"SSH key PLUS fresh authenticator code after removal")
+    except (HardeningError,KeyboardInterrupt,OSError):
+        confirmed=False
+    print("  Reboot during a maintenance window, then recheck MFA, services and cloud-init. Home/files retained; review orphaned UID ownership.")
+    return outcome("Ubuntu removed / personal MFA retained / reboot and cloud-init review" if confirmed else "Ubuntu removed / personal access recheck pending — use console",
+                   "VERIFIED" if confirmed else "REVIEW",
+                   evidence("Default account","Local and NSS account absence verified; home not deleted"),
+                   evidence("Replacement login","Fresh personal MFA/sudo confirmed" if confirmed else "Unconfirmed after deletion; use console","OPERATOR" if confirmed else "REVIEW"),
+                   evidence("Persistence","Post-removal reboot/services and cloud-init review remains manual","MANUAL"))
 
 
 def rotate_managed_totp(runner,opts,info,port):
@@ -7273,7 +7576,9 @@ def main(argv: Sequence[str]) -> int:
                     show_module_result(item,detailed=opts.verbose)
                 except BaseException as exc:
                     bm.rollback()
-                    item={"module":name,"status":"failed / rollback incomplete" if bm.rollback_errors else "failed / rollback attempted",
+                    failure_detail=("failed / earlier checkpoint committed; review current state" if bm._committed else
+                                    "failed / rollback incomplete" if bm.rollback_errors else "failed / rollback attempted")
+                    item={"module":name,"status":failure_detail,
                           "state":"FAILED","verification":[],"seconds":round(time.monotonic()-started,2),"backup":str(bm.session_dir)}
                     results.append(item)
                     show_module_result(item,detailed=opts.verbose)
