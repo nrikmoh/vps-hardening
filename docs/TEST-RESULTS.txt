@@ -1,6 +1,8 @@
-VPS Guard v4.3.1 — local regression run
+VPS Guard v4.3.2 local regression evidence
 Python 3.12.16
-No live apply or Telegram send performed.
+Isolated mocks/fixtures; no live firewall, WireGuard gateway or cloud changes.
+Expected environment-dependent skips: native systemd verify, real PAM authenticator module.
+Smoke checks: compileall, --version, OCI dry-run JSON, module JSON, beginner guide passed.
 
 test_atomic_write_read_only_refused (test_hardening.BackupTests.test_atomic_write_read_only_refused) ... ok
 test_atomic_write_refuses_symlink (test_hardening.BackupTests.test_atomic_write_refuses_symlink) ... ok
@@ -268,9 +270,40 @@ test_explicit_skipped_never_becomes_verified (test_verification.VerificationCont
 test_guidance_only_has_explicit_manual_result (test_verification.VerificationContractTests.test_guidance_only_has_explicit_manual_result) ... ok
 test_immediate_and_saved_results_print_check_details (test_verification.VerificationContractTests.test_immediate_and_saved_results_print_check_details) ... ok
 test_port_dispatch_propagates_module_outcomes (test_verification.VerificationContractTests.test_port_dispatch_propagates_module_outcomes) ... ok
+test_bad_key_and_invalid_vpn_network (test_wireguard_432.WireGuardConfig.test_bad_key_and_invalid_vpn_network) ... ok
+test_custom_hooks_and_save_config_refused (test_wireguard_432.WireGuardConfig.test_custom_hooks_and_save_config_refused) ... ok
+test_custom_peer_preshared_key_refused (test_wireguard_432.WireGuardConfig.test_custom_peer_preshared_key_refused) ... ok
+test_handshake_only_not_verified (test_wireguard_432.WireGuardConfig.test_handshake_only_not_verified) ... ok
+test_invalid_and_duplicate_peer_addresses_refused (test_wireguard_432.WireGuardConfig.test_invalid_and_duplicate_peer_addresses_refused) ... ok
+test_legacy_hooks_and_peers_recognized (test_wireguard_432.WireGuardConfig.test_legacy_hooks_and_peers_recognized) ... ok
+test_no_hooks_required_for_persistent_only (test_wireguard_432.WireGuardConfig.test_no_hooks_required_for_persistent_only) ... ok
+test_no_operator_test_not_verified (test_wireguard_432.WireGuardConfig.test_no_operator_test_not_verified) ... ok
+test_peer_add_preserves_old_and_never_generates_keys (test_wireguard_432.WireGuardConfig.test_peer_add_preserves_old_and_never_generates_keys) ... ok
+test_peer_removal_preserves_other_membership (test_wireguard_432.WireGuardConfig.test_peer_removal_preserves_other_membership) ... ok
+test_port_collision_and_negative_retirement (test_wireguard_432.WireGuardConfig.test_port_collision_and_negative_retirement) ... ok
+test_repair_migrates_exact_legacy_hooks_without_keys_or_restart (test_wireguard_432.WireGuardConfig.test_repair_migrates_exact_legacy_hooks_without_keys_or_restart) ... ok
+test_route_conflict_and_existing_connected_route (test_wireguard_432.WireGuardConfig.test_route_conflict_and_existing_connected_route) ... ok
+test_runtime_peer_drift_refused_before_edit (test_wireguard_432.WireGuardConfig.test_runtime_peer_drift_refused_before_edit) ... ok
+test_success_requires_bidirectional_counter_increase (test_wireguard_432.WireGuardConfig.test_success_requires_bidirectional_counter_increase) ... ok
+test_health_allowlist_rejects_changes (test_wireguard_432.WireGuardHealth.test_health_allowlist_rejects_changes) ... ok
+test_port_drift_is_warning_even_with_forward_rules (test_wireguard_432.WireGuardHealth.test_port_drift_is_warning_even_with_forward_rules) ... ok
+test_bad_saved_file_no_mutation (test_wireguard_432.WireGuardRules.test_bad_saved_file_no_mutation) ... ok
+test_concurrent_change_refused (test_wireguard_432.WireGuardRules.test_concurrent_change_refused) ... ok
+test_custom_forward_and_nat_refused (test_wireguard_432.WireGuardRules.test_custom_forward_and_nat_refused) ... ok
+test_drop_policy_supported (test_wireguard_432.WireGuardRules.test_drop_policy_supported) ... ok
+test_incorrect_existing_port_after_reject_moved_no_duplicates (test_wireguard_432.WireGuardRules.test_incorrect_existing_port_after_reject_moved_no_duplicates) ... ok
+test_mutation_failure_rollback (test_wireguard_432.WireGuardRules.test_mutation_failure_rollback) ... ok
+test_never_retire_other_input_without_consent (test_wireguard_432.WireGuardRules.test_never_retire_other_input_without_consent) ... ok
+test_noop_has_no_mutations (test_wireguard_432.WireGuardRules.test_noop_has_no_mutations) ... ok
+test_normalize_state_order_and_implicit_udp_match (test_wireguard_432.WireGuardRules.test_normalize_state_order_and_implicit_udp_match) ... ok
+test_old_port_and_order_fixture (test_wireguard_432.WireGuardRules.test_old_port_and_order_fixture) ... ok
+test_plan_validates_before_live_changes (test_wireguard_432.WireGuardRules.test_plan_validates_before_live_changes) ... ok
+test_rollback_restores_exact_runtime_order_and_duplicates (test_wireguard_432.WireGuardRules.test_rollback_restores_exact_runtime_order_and_duplicates) ... ok
+test_unrestricted_input_forward_refused (test_wireguard_432.WireGuardRules.test_unrestricted_input_forward_refused) ... ok
+test_valid_existing_port_before_reject_kept (test_wireguard_432.WireGuardRules.test_valid_existing_port_before_reject_kept) ... ok
 
 ----------------------------------------------------------------------
-Ran 266 tests in 2.697s
+Ran 297 tests in 2.379s
 
 OK (skipped=2)
 Native PAM tests: kernel audit unavailable; test-only audit_open fixture active.

@@ -415,8 +415,10 @@ class FinalStabilizationTests(Base):
         self.assertIn("skipped",outcome.status)
 
     def test_wireguard_decline_has_explicit_status(self):
-        with mock.patch.object(h,"prompt_yes_no",return_value=False),mock.patch.object(h,"install_wireguard",side_effect=AssertionError("installed")):
-            self.assertIn("skipped",h.setup_wireguard(mock.Mock(),h.RunOptions(),h.SystemInfo(),"22",mock.Mock()).status)
+        runner=mock.Mock()
+        with mock.patch.object(h,"prompt_yes_no",return_value=False):
+            self.assertIn("skipped",h.setup_wireguard(runner,h.RunOptions(),h.SystemInfo(),"22",mock.Mock()).status)
+        self.assertEqual(runner.mock_calls,[])
 
 
 class BackupTests(Base):

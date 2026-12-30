@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPS Hardening Script v4.3.0
+VPS Hardening Script v4.3.2
 =========================
 
 A provider- and distro-aware hardening orchestrator with:
@@ -66,7 +66,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 # Version & global constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "4.3.1"
+SCRIPT_VERSION = "4.3.2"
 # v4.2: OCI-first provider guidance, read-only planning, safer apply lifecycle,
 # explicit optional modules, credential-safe logging and regression tests.
 SCRIPT_NAME = "VPS Hardening Script"
@@ -3452,310 +3452,572 @@ def _dpkg_installed(runner: CommandRunner, pkg: str) -> bool:
 # manually after verifying the VPN works from a second device.
 # ---------------------------------------------------------------------------
 
+# WireGuard IPv4 internet gateway. One firewall owner: existing raw
+# iptables-persistent. Never save the entire runtime ruleset or flush tables.
 WG_DIR = pathlib.Path("/etc/wireguard")
+WG_FORWARD_FILE = pathlib.Path("/etc/sysctl.d/99-vps-wireguard-forward.conf")
+WG_PRIVATE_RANGES = tuple(ipaddress.ip_network(x) for x in
+                          ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+WG_CHAINS = (("filter", "INPUT"), ("filter", "FORWARD"), ("nat", "POSTROUTING"))
 
 
-def wg_installed(runner: CommandRunner) -> bool:
-    return runner.exists("wg")
+def wg_name(value):
+    return isinstance(value, str) and re.fullmatch(r"wg[0-9]{1,13}", value) is not None
 
 
-def install_wireguard(runner: CommandRunner) -> None:
-    if wg_installed(runner):
-        log().info_ui("WireGuard already installed.")
-        return
-    log().step("Installing wireguard")
-    runner.run(["apt-get", "update", "-qq"], check=False)
-    runner.run([
-        "apt-get", "install", "-y", "-qq",
-        "-o", "Dpkg::Options::=--force-confdef",
-        "-o", "Dpkg::Options::=--force-confold",
-        "wireguard", "wireguard-tools",
-    ])
-
-
-def wg_generate_keypair(runner: CommandRunner) -> tuple[str, str]:
-    if runner.dry_run:
-        return "DRYRUNPRIVATEKEYPLACEHOLDER", "DRYRUNPUBLICKEYPLACEHOLDER"
-    priv = runner.capture(["wg", "genkey"])
-    if not priv:
-        raise HardeningError("Failed to generate WireGuard private key.")
-    pub = runner.capture(["wg", "pubkey"], input_text=priv)
-    if not pub:
-        # Older wg may not accept stdin; use a temp file
-        with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
-            tmp.write(priv + "\n")
-            tmp_path = tmp.name
-        try:
-            pub = runner.capture(["wg", "pubkey", tmp_path])
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    return priv, pub
-
-
-def prompt_wg_config(info: SystemInfo) -> dict:
-    log().subsection("WireGuard configuration")
-
-    print(c(f"  Recommended subnet: {DEFAULT_WG_SUBNET}", Colour.DIM))
-    print(c("  This avoids Docker (172.16/12), Tailscale (100.64/10), and home LANs.", Colour.DIM))
-    print()
-
-    def _validate_cidr(v: str) -> bool:
-        try:
-            ipaddress.ip_network(v, strict=False)
-            return True
-        except Exception:
-            return False
-
-    subnet = prompt_input(
-        "WireGuard subnet (CIDR)",
-        default=DEFAULT_WG_SUBNET,
-        validate=_validate_cidr,
-        validator_msg="Enter a valid CIDR, e.g. 10.200.200.0/24",
-    )
-    net = ipaddress.ip_network(subnet, strict=False)
-    if net.version != 4 or not 16 <= net.prefixlen <= 30 or not net.is_private:
-        raise HardeningError("Choose a private IPv4 WireGuard network between /16 and /30.")
-    server_ip = str(net.network_address + 1)
-    client_ip = str(net.network_address + 2)
-
-    port_raw = prompt_input(
-        "WireGuard listen port (UDP)",
-        default=str(DEFAULT_WG_PORT),
-        validate=lambda v: v.isdigit() and 1 <= int(v) <= 65535,
-        validator_msg="Must be an integer in 1-65535.",
-    )
-    port = int(port_raw)
-
-    iface = prompt_input(
-        "Interface name",
-        default=DEFAULT_WG_INTERFACE,
-        validate=lambda v: re.fullmatch(r"wg\d+", v) is not None,
-        validator_msg="Interface must be wg0, wg1, ...",
-    )
-
-    # Detect the primary physical interface for NAT
-    phys_iface = runner_capture_default_route()
-
-    return {
-        "subnet": str(net),
-        "server_ip": server_ip,
-        "client_ip": client_ip,
-        "port": port,
-        "iface": iface,
-        "phys_iface": phys_iface,
-        "prefixlen": net.prefixlen,
-    }
-
-
-def runner_capture_default_route() -> str:
-    """Return the primary network interface name."""
+def wg_public_key(value):
+    # WireGuard 32-byte base64 key; reject zero or noncanonical encodings.
+    import base64
     try:
-        out = subprocess.run(
-            ["ip", "route", "show", "default"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-        m = re.search(r"\bdev\s+(\S+)", out)
-        if m:
-            return m.group(1)
-    except Exception:
+        decoded = base64.b64decode(value, validate=True)
+        return len(decoded) == 32 and any(decoded) and base64.b64encode(decoded).decode() == value
+    except (ValueError, TypeError):
+        return False
+
+
+def wg_config_values(iface, address, port, egress):
+    try:
+        addr = ipaddress.IPv4Interface(address)
+        net = addr.network
+        if (not wg_name(iface) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", egress)
+                or egress == iface or not 1 <= int(port) <= 65535
+                or not 16 <= net.prefixlen <= 30
+                or not any(net.subnet_of(private) for private in WG_PRIVATE_RANGES)
+                or addr.ip in (net.network_address, net.broadcast_address)):
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise HardeningError("Use one RFC1918 IPv4 subnet (/16-/30), a valid UDP port and a distinct egress interface")
+    return {"iface":iface,"subnet":str(net),"server_ip":str(addr.ip),
+            "prefixlen":net.prefixlen,"port":int(port),"phys_iface":egress}
+
+
+def wg_default_interface(runner):
+    result = runner.run(["ip","-j","-4","route","show","default"])
+    try:
+        routes = json.loads(result.stdout)
+        if len(routes) == 1 and not routes[0].get("nexthops"):
+            dev = routes[0]["dev"]
+            if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}",dev) and not wg_name(dev):
+                return dev
+    except (ValueError, KeyError, TypeError):
         pass
-    raise HardeningError("No default route interface detected; configure VPN manually.")
+    raise HardeningError("A single ordinary IPv4 default route is required; review custom routing manually")
 
 
-def write_wg_server_config(runner: CommandRunner, cfg: dict,
-                           server_priv: str, client_pub: str) -> pathlib.Path:
-    if _dry_skip(f"/etc/wireguard/{cfg['iface']}.conf"): return WG_DIR / f"{cfg['iface']}.conf"
-    WG_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(WG_DIR, 0o700)
-
-    priv_file = WG_DIR / "server_private.key"
-    atomic_write(priv_file, server_priv + "\n")
-    os.chmod(priv_file, 0o600)
-
-    conf = WG_DIR / f"{cfg['iface']}.conf"
-    atomic_write(conf, textwrap.dedent(f"""\
-        # VPS Hardening v4.2 — WireGuard server
-        [Interface]
-        Address    = {cfg['server_ip']}/{cfg['prefixlen']}
-        ListenPort = {cfg['port']}
-        PrivateKey = {server_priv}
-
-        # NAT traffic from VPN clients out through the physical interface
-        PostUp   = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s {cfg['subnet']} -o {cfg['phys_iface']} -j MASQUERADE
-        PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s {cfg['subnet']} -o {cfg['phys_iface']} -j MASQUERADE
-
-        [Peer]
-        # Client
-        PublicKey  = {client_pub}
-        AllowedIPs = {cfg['client_ip']}/32
-    """))
-    os.chmod(conf, 0o600)
-    return conf
+def wg_check_overlap(runner,cfg,existing=False):
+    net=ipaddress.ip_network(cfg["subnet"])
+    try:
+        routes=json.loads(runner.run(["ip","-j","-4","route","show","table","main"]).stdout)
+        for route in routes:
+            if route.get("dst") in (None,"default"): continue
+            other=ipaddress.IPv4Network(route["dst"],strict=False)
+            if other.overlaps(net) and not (existing and route.get("dev")==cfg["iface"] and other==net):
+                raise HardeningError("VPN subnet overlaps an existing IPv4 route; stop and review")
+    except (ValueError, KeyError, TypeError):
+        raise HardeningError("IPv4 route overlap could not be checked")
 
 
-def write_wg_client_config(cfg: dict, server_pub: str,
-                           server_endpoint: str, client_priv: str) -> pathlib.Path:
-    if _dry_skip(f"wg client config for {cfg['iface']}"): return pathlib.Path(f"/root/wg-client-{cfg['iface']}.conf")
-    client_conf = pathlib.Path(f"/root/wg-client-{cfg['iface']}.conf")
-    if client_conf.exists() or client_conf.is_symlink():
-        raise HardeningError("Existing WireGuard client configuration retained")
-    atomic_write(client_conf, textwrap.dedent(f"""\
-        # VPS Hardening v4.2 — WireGuard client
-        # Import this into your client (wg-quick, WireGuard app, etc.)
-        [Interface]
-        Address    = {cfg['client_ip']}/32
-        # Private key: protect this complete client file; never send it in logs.
-        PrivateKey = {client_priv}
-        DNS        = 1.1.1.1
-
-        [Peer]
-        PublicKey  = {server_pub}
-        Endpoint   = {server_endpoint}:{cfg['port']}
-        AllowedIPs = {cfg['subnet']}, 0.0.0.0/0
-        PersistentKeepalive = 25
-    """))
-    os.chmod(client_conf, 0o600)
-    return client_conf
+def wg_root_file(path, private=False):
+    if path.is_symlink() or not path.is_file():
+        raise HardeningError("Expected a regular, non-symlinked configuration file")
+    st=path.stat()
+    if st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022 or (private and stat.S_IMODE(st.st_mode) not in (0o400,0o600)):
+        raise HardeningError("Configuration ownership or permissions are unsafe; review manually")
+    if path.parent.is_symlink() or path.parent.stat().st_uid!=0 or path.parent.stat().st_mode&(0o077 if private else 0o022):
+        raise HardeningError("Configuration parent is not securely root controlled")
+    return path.read_text()
 
 
-def setup_wireguard(runner: CommandRunner, opts: RunOptions,
-                    info: SystemInfo, ssh_port: str,
-                    notifier: TelegramNotifier) -> ModuleOutcome:
-    if opts.skip_wireguard:
-        log().info_ui("WireGuard module skipped by flag.")
-        return ModuleOutcome("skipped / flag")
+def wg_legacy_hooks(cfg):
+    net,dev=cfg["subnet"],cfg["phys_iface"]
+    def hook(op):
+        return (f"iptables {op} FORWARD -i %i -j ACCEPT; "
+                f"iptables {op} FORWARD -o %i -j ACCEPT; "
+                f"iptables -t nat {op} POSTROUTING -s {net} -o {dev} -j MASQUERADE")
+    return {"PostUp":hook("-A"),"PostDown":hook("-D")}
 
-    log().section("Module 10 — WireGuard VPN")
 
-    if not prompt_yes_no("Set up WireGuard VPN?", default=True):
-        log().info_ui("WireGuard skipped.")
-        return ModuleOutcome("skipped / setup declined")
+def wg_parse_config(text,iface,egress):
+    """Only simple script-generated servers. Never execute hooks from a file."""
+    if not any(line.startswith(("# VPS Hardening v4.2"," # VPS Hardening v4.2","# VPS Guard managed WireGuard")) for line in text.splitlines()[:3]):
+        raise HardeningError("Unrecognized WireGuard configuration; preserve it and review manually")
+    interface=None; peers=[]; section=None
+    for raw in text.splitlines():
+        line=raw.split("#",1)[0].strip()
+        if not line: continue
+        if line=="[Interface]" and interface is None and not peers:
+            interface={}; section=interface; continue
+        if line=="[Peer]" and interface is not None:
+            section={}; peers.append(section); continue
+        if section is None or "=" not in line:
+            raise HardeningError("Unsupported WireGuard configuration syntax")
+        key,value=map(str.strip,line.split("=",1))
+        if key in section or not value:
+            raise HardeningError("Duplicate or empty WireGuard setting; no automatic edit")
+        section[key]=value
+    if interface is None or not {"Address","ListenPort","PrivateKey"}<=interface.keys():
+        raise HardeningError("Missing required WireGuard interface settings")
+    if interface.keys()-{"Address","ListenPort","PrivateKey","MTU","PostUp","PostDown"}:
+        raise HardeningError("Custom WireGuard interface directives; no automatic edit")
+    cfg=wg_config_values(iface,interface["Address"],interface["ListenPort"],egress)
+    if not wg_public_key(interface["PrivateKey"]):
+        raise HardeningError("Invalid WireGuard server key; no automatic replacement")
+    hooks={key:interface[key] for key in ("PostUp","PostDown") if key in interface}
+    if hooks and hooks!=wg_legacy_hooks(cfg):
+        raise HardeningError("Custom or incomplete WireGuard hooks; no automatic edit")
+    net=ipaddress.ip_network(cfg["subnet"]); allocated={}
+    for peer in peers:
+        if peer.keys()!={"PublicKey","AllowedIPs"} or not wg_public_key(peer["PublicKey"]):
+            raise HardeningError("Custom peer settings or invalid key; review manually")
+        try:
+            address=ipaddress.IPv4Network(peer["AllowedIPs"])
+            if (address.prefixlen!=32 or address.network_address not in net
+                    or address.network_address in (net.network_address,net.broadcast_address,ipaddress.ip_address(cfg["server_ip"]))
+                    or str(address) in allocated.values() or peer["PublicKey"] in allocated):
+                raise ValueError()
+        except ValueError:
+            raise HardeningError("Peer tunnel addresses must be unique client /32 addresses in the VPN subnet")
+        allocated[peer["PublicKey"]]=str(address)
+    cfg["peers"]=allocated
+    cfg["legacy_hooks"]=bool(hooks)
+    cfg["private_key"]=interface["PrivateKey"]
+    return cfg
 
-    if runner.exists("wg"):
-        active=runner.run(["wg","show","interfaces"],check=False)
-        if active.ok and active.stdout.strip():
-            return outcome("existing WireGuard interface(s) retained; independent peer test required","PRESERVED",
-                           evidence("WireGuard","One or more live interfaces observed; no keys regenerated"),
-                           evidence("Peer/routing","Operator test required","MANUAL"))
-    install_wireguard(runner)
-    bm = backup()
 
-    # Backup any existing config
-    if WG_DIR.is_dir():
-        bm.backup_file(WG_DIR)
+def wg_live_peers(runner,iface):
+    result=runner.run(["wg","show",iface,"allowed-ips"])
+    peers={}
+    for line in result.stdout.splitlines():
+        fields=line.split()
+        if len(fields)!=2 or not wg_public_key(fields[0]) or fields[0] in peers:
+            raise HardeningError("Runtime peer routes are ambiguous; no automatic edit")
+        try: peers[fields[0]]=str(ipaddress.IPv4Network(fields[1]))
+        except ValueError: raise HardeningError("Runtime peer route is unsupported")
+    return peers
 
-    cfg = prompt_wg_config(info)
-    if (WG_DIR / f"{cfg['iface']}.conf").exists() or (WG_DIR / "server_private.key").exists():
-        log().warn_ui("Existing WireGuard state detected; preserving keys and peers. Manage it manually.")
-        return ModuleOutcome("existing WireGuard configuration retained / peer review")
-    unit=f"wg-quick@{cfg['iface']}"
-    if runner.capture(["systemctl","is-active",unit])=="active" or runner.capture(["wg","show","interfaces"]).split().count(cfg["iface"]):
-        return ModuleOutcome("review / existing WireGuard interface retained")
-    endpoint = prompt_input("Public/reachable WireGuard endpoint (DNS or IPv4)",
-                            validate=lambda v: bool(re.fullmatch(r"[A-Za-z0-9.-]{1,253}", v)),
-                            validator_msg="Enter an IPv4 or DNS hostname.")
-    print_cloud_guidance(info, [(f"udp/{cfg['port']}", "WireGuard")])
-    if not prompt_yes_no("Have you checked subnet conflicts and allowed the WireGuard port in the provider firewall?", default=False):
-        return ModuleOutcome("skipped / network prerequisites not confirmed")
 
-    log().step("Generating server keypair")
-    server_priv, server_pub = wg_generate_keypair(runner)
+def wg_verify_runtime(runner,cfg):
+    iface=cfg["iface"]
+    if (runner.capture(["systemctl","is-active","wg-quick@"+iface])!="active"
+            or runner.capture(["wg","show","interfaces"]).split()!=[iface]
+            or runner.capture(["wg","show",iface,"listen-port"])!=str(cfg["port"])
+            or wg_live_peers(runner,iface)!=cfg["peers"]):
+        raise HardeningError("Saved and live WireGuard interface, port or peers differ; reconcile manually before editing")
+    public=runner.capture(["wg","pubkey"],input_text=cfg["private_key"]+"\n")
+    if not wg_public_key(public) or public!=runner.capture(["wg","show",iface,"public-key"]):
+        raise HardeningError("Saved and live server keys differ; no automatic overwrite")
+    try:
+        addresses=json.loads(runner.run(["ip","-j","-4","addr","show","dev",iface]).stdout)
+        observed=[f"{entry['local']}/{entry['prefixlen']}" for row in addresses for entry in row["addr_info"] if entry["family"]=="inet"]
+        if observed!=[f"{cfg['server_ip']}/{cfg['prefixlen']}"]: raise ValueError()
+    except (ValueError,KeyError,TypeError):
+        raise HardeningError("Saved and live tunnel addresses differ; no automatic edit")
+    if cfg["port"] not in wg_udp_ports(runner):
+        raise HardeningError("WireGuard UDP socket was not observed")
+    return public
 
-    log().step("Generating client keypair (for convenience; you may replace it)")
-    client_priv, client_pub = wg_generate_keypair(runner)
 
-    # Write server config
-    log().step(f"Writing /etc/wireguard/{cfg['iface']}.conf")
-    write_wg_server_config(runner, cfg, server_priv, client_pub)
+def wg_rule_key(line):
+    # Canonicalize implicit UDP match and conntrack state order emitted by -S.
+    args=shlex.split(line)
+    normalized=[]; pos=0
+    while pos<len(args):
+        if args[pos:pos+2]==["-m","udp"] and "-p" in args and args[args.index("-p")+1]=="udp":
+            pos+=2; continue
+        if args[pos]=="--ctstate" and pos+1<len(args):
+            normalized.extend(("--ctstate",",".join(sorted(args[pos+1].split(",")))))
+            pos+=2; continue
+        normalized.append(args[pos]); pos+=1
+    return tuple(normalized)
 
-    # Enable IP forwarding (sysctl drop-in)
-    log().step("Enabling IP forwarding")
-    fwd = pathlib.Path("/etc/sysctl.d/99-vps-wireguard-forward.conf")
-    if fwd.exists():
-        bm.backup_file(fwd)
-    atomic_write(fwd, "net.ipv4.ip_forward = 1\n"
-        "# IPv6 forwarding left unchanged\n")
-    os.chmod(fwd, 0o644)
-    previous_forward=runner.run(["sysctl","-n","net.ipv4.ip_forward"]).stdout.strip()
-    if previous_forward not in ("0","1"): raise HardeningError("IP forwarding state unavailable")
-    bm.register_undo("restore runtime IPv4 forwarding",lambda:runner.run(["sysctl","-w",f"net.ipv4.ip_forward={previous_forward}"]))
-    runner.run(["sysctl","-w","net.ipv4.ip_forward=1"])
 
-    # Enable interface
-    log().step(f"Enabling wg-quick@{cfg['iface']}")
-    bm.register_undo("disable newly configured WireGuard service",lambda:runner.run(["systemctl","disable","--now",unit]))
-    runner.run(["systemctl", "enable", unit])
-    runner.run(["systemctl", "start", unit])
-    time.sleep(2)
+def wg_rule_spec(cfg,chain,obsolete=None):
+    iface,dev,net,port=cfg["iface"],cfg["phys_iface"],cfg["subnet"],cfg["port"]
+    if chain=="INPUT":
+        desired=[f"-A INPUT -p udp -m udp --dport {port} -j ACCEPT"]
+        legacy=[f"-A INPUT -p udp -m udp --dport {obsolete} -j ACCEPT"] if obsolete else []
+    elif chain=="FORWARD":
+        desired=[f"-A FORWARD -s {net} ! -d 169.254.0.0/16 -i {iface} -o {dev} -m conntrack --ctstate NEW,RELATED,ESTABLISHED -j ACCEPT",
+                 f"-A FORWARD -d {net} -i {dev} -o {iface} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"]
+        legacy=[f"-A FORWARD -i {iface} -j ACCEPT",f"-A FORWARD -o {iface} -j ACCEPT"]
+    elif chain=="POSTROUTING":
+        desired=[f"-A POSTROUTING -s {net} -o {dev} -j MASQUERADE"]; legacy=[]
+    else: raise HardeningError("Unsupported firewall chain")
+    return desired,{wg_rule_key(row) for row in desired+legacy}
 
-    if runner.capture(["systemctl", "is-active", f"wg-quick@{cfg['iface']}"]) != "active":
-        raise HardeningError("WireGuard service failed verification; configuration rollback attempted")
 
-    interfaces=runner.run(["wg","show","interfaces"]).stdout.split()
-    listen=runner.run(["wg","show",cfg["iface"],"listen-port"]).stdout.strip()
-    if cfg["iface"] not in interfaces or listen != str(cfg["port"]) or runner.capture(["sysctl","-n","net.ipv4.ip_forward"]) != "1":
-        raise HardeningError("WireGuard interface, listen port or forwarding failed verification")
-    log().ok(f"WireGuard {cfg['iface']} interface and UDP listen port verified.")
+def wg_terminal(line,chain):
+    return bool(re.fullmatch(r"-A "+chain+r" -j (?:DROP|REJECT)(?: --reject-with [a-z0-9-]+)?",line))
 
-    # Open UDP port in whatever host firewall is present
-    open_host_port(runner, bm, info, str(cfg['port']), "udp")
 
-    if info.has_ufw:
-     
-        # UFW's default routed policy is DENY, which silently drops ALL
-        # forwarded VPN traffic. Allow forwarding between the tunnel and the
-        # physical interface, plus traffic arriving on the tunnel itself.
-        log().step("Allowing VPN forwarding through UFW (route rules)")
-        runner.run(["ufw", "route", "allow", "in", f"on {cfg['iface']}",
-                    "out", f"on {cfg['phys_iface']}"], check=False)
-        runner.run(["ufw", "allow", "in", f"on {cfg['iface']}"], check=False)
-        bm.register_undo(
-            f"remove ufw route rule for {cfg['iface']}",
-            lambda: runner.run(["ufw", "delete", "route", "allow", "in",
-                                f"on {cfg['iface']}", "out",
-                                f"on {cfg['phys_iface']}"], check=False),
-        )
-        bm.register_undo(
-            f"remove ufw in rule for {cfg['iface']}",
-            lambda: runner.run(["ufw", "delete", "allow", "in",
-                                f"on {cfg['iface']}"], check=False),
-        )
+def wg_chain_plan(cfg,chain,lines,policy,obsolete=None):
+    desired,owned=wg_rule_spec(cfg,chain,obsolete)
+    retained=[line for line in lines if wg_rule_key(line) not in owned]
+    # A custom routed policy could contain isolation, forwarding or NAT
+    # exceptions. Do not bypass it with an automatically inserted allow.
+    if chain=="FORWARD" and (any(not wg_terminal(line,chain) for line in retained)
+            or not (policy=="DROP" or any(wg_terminal(line,chain) for line in retained))):
+        raise HardeningError("Custom or unrestricted FORWARD policy; manual VPN firewall review required")
+    if chain=="POSTROUTING" and retained:
+        raise HardeningError("Custom POSTROUTING rules; automatic VPN NAT would be ambiguous")
+    if chain=="INPUT" and not (policy=="DROP" or any(wg_terminal(line,chain) for line in retained)):
+        raise HardeningError("No supported default-deny INPUT policy found")
+    if chain=="INPUT":
+        first_deny=next((i for i,line in enumerate(lines) if wg_terminal(line,chain)),len(lines))
+        matched=[i for i,line in enumerate(lines) if wg_rule_key(line) in owned]
+        if len(matched)==1 and matched[0]<first_deny and wg_rule_key(lines[matched[0]])==wg_rule_key(desired[0]):
+            return list(lines),owned
+    index=next((i for i,line in enumerate(retained) if wg_terminal(line,chain)),len(retained))
+    return retained[:index]+desired+retained[index:],owned
 
-    # A complete importable client configuration is sensitive and is never printed.
-    client_conf = write_wg_client_config(cfg,server_pub,endpoint,client_priv)
-    if stat.S_IMODE(client_conf.stat().st_mode)!=0o600 or client_conf.stat().st_uid!=0:
-        raise HardeningError("WireGuard client file is not root private")
-    peers=runner.run(["wg","show",cfg["iface"],"peers"]).stdout.split()
-    if client_pub not in peers:
-        raise HardeningError("Configured WireGuard peer not observed")
 
-    print()
-    print(c("  ┌────────────────────────────────────────────────────────────┐", Colour.CYAN))
-    print(c("  │  WireGuard client files written to /root/                  │", Colour.CYAN))
-    print(c("  └────────────────────────────────────────────────────────────┘", Colour.CYAN))
-    print(f"    Client config:  {c(str(client_conf), Colour.CYAN)}")
-    print("    Contains private client key; transfer securely to its intended client.")
-    print()
-    print(c("  Provider firewall reminder:", Colour.YELLOW))
-    print(c(f"    Open UDP/{cfg['port']} in your provider's firewall.", Colour.YELLOW))
-    print()
+def wg_rule_equal(left,right):
+    return [wg_rule_key(x) for x in left]==[wg_rule_key(x) for x in right]
 
-    log().info_ui("SSH binding remains unchanged. Verify the WireGuard peer from a second device before any manual access restriction.")
 
-    notifier.send(
-        f"<b>WireGuard up</b>\n"
-        f"Interface: <code>{cfg['iface']}</code>\n"
-        f"Server IP: <code>{cfg['server_ip']}</code>\n"
-        f"Listen port: <code>{cfg['port']}/udp</code>\n"
-        f"Client config saved to <code>{client_conf}</code>"
-    )
-    return outcome("WireGuard interface and UDP port verified; external peer test pending", "REVIEW",
-                   evidence("WireGuard runtime","Service active, interface present, expected listen port, configured peer and forwarding observed"),
-                   evidence("Client configuration","Complete root-owned 0600 file; secret values not displayed"),
-                   evidence("Peer connectivity","Test handshake and routing from authorized client","MANUAL"))
+def wg_persisted_plan(text,cfg,obsolete=None):
+    lines=text.splitlines()
+    for table,chain in WG_CHAINS:
+        try:
+            if lines.count("*"+table)!=1: raise ValueError()
+            start=lines.index("*"+table)+1; end=lines.index("COMMIT",start)
+            block=lines[start:end]
+            policy=next(row.split()[1] for row in block if row.startswith(":"+chain+" "))
+        except (ValueError,StopIteration,IndexError):
+            raise HardeningError("Existing IPv4 persistence file missing a required table/chain")
+        if policy not in ("ACCEPT","DROP"):raise HardeningError("Unexpected persisted built-in policy")
+        positions=[i for i,row in enumerate(block) if row.startswith("-A "+chain+" ")]
+        original=[block[i] for i in positions]
+        updated,_=wg_chain_plan(cfg,chain,original,policy,obsolete)
+        if not wg_rule_equal(original,updated):
+            offset=positions[0] if positions else len(block)
+            block=[line for i,line in enumerate(block) if i not in positions]
+            block[offset:offset]=updated
+            lines[start:end]=block
+    return "\n".join(lines)+"\n"
+
+
+def wg_iptables_prefix(table):
+    return ["iptables","-w","5"]+([] if table=="filter" else ["-t",table])
+
+
+def wg_chain_read(runner,table,chain):
+    res=runner.run(wg_iptables_prefix(table)+["-S",chain])
+    rows=res.stdout.splitlines()
+    policy=next((row.split()[2] for row in rows if row.startswith("-P "+chain+" ") and len(row.split())==3),"")
+    if policy not in ("ACCEPT","DROP"): raise HardeningError("Firewall built-in chain policy unavailable")
+    return [row for row in rows if row.startswith("-A "+chain+" ")],policy
+
+
+def wg_apply_chain(runner,bm,table,chain,original,updated,owned):
+    if wg_rule_equal(original,updated): return
+    prefix=wg_iptables_prefix(table)
+    if not wg_rule_equal(wg_chain_read(runner,table,chain)[0],original):
+        raise HardeningError("Firewall changed concurrently; no further VPN rule edits")
+    # Remove only known exact rules, remembering the position of each.
+    for row in original:
+        if wg_rule_key(row) not in owned: continue
+        live,_=wg_chain_read(runner,table,chain)
+        index=next((i for i,x in enumerate(live) if wg_rule_key(x)==wg_rule_key(row)),None)
+        if index is None: raise HardeningError("VPN rule disappeared during maintenance")
+        args=shlex.split(live[index])[2:]
+        runner.run(prefix+["-D",chain,*args])
+        bm.register_undo("restore previous VPN rule",lambda args=args,index=index:runner.run(prefix+["-I",chain,str(index+1),*args]))
+    for index,row in enumerate(updated):
+        if wg_rule_key(row) not in owned: continue
+        args=shlex.split(row)[2:]
+        runner.run(prefix+["-I",chain,str(index+1),*args])
+        bm.register_undo("remove inserted VPN rule",lambda args=args:runner.run(prefix+["-D",chain,*args]))
+    if not wg_rule_equal(wg_chain_read(runner,table,chain)[0],updated):
+        raise HardeningError("VPN firewall order/read-back failed")
+
+
+def wg_firewall_preflight(runner,info):
+    ufw_active=False
+    if runner.exists("ufw"):
+        status=runner.run(["ufw","status"],check=False)
+        if not status.ok:raise HardeningError("UFW state unavailable; do not combine firewall managers")
+        ufw_active="Status: active" in status.stdout
+    if (info.has_docker or info.has_tailscale or ufw_active or not runner.exists("iptables")
+            or not runner.exists("iptables-restore")
+            or runner.capture(["systemctl","is-enabled","netfilter-persistent"])!="enabled"
+            or runner.capture(["systemctl","is-active","netfilter-persistent"])!="active"):
+        raise HardeningError("Automatic VPN changes require a supported raw IPv4 firewall with active/enabled netfilter-persistent; UFW/custom/container/VPN policies require manual review")
+    rows,policy=wg_chain_read(runner,"filter","INPUT")
+    if policy!="DROP" and not any(wg_terminal(line,"INPUT") for line in rows):
+        raise HardeningError("No supported default-deny IPv4 INPUT policy")
+    wg_root_file(IPTABLES_RULES_V4)
+
+
+def wg_plan_firewall(runner,cfg,obsolete=None):
+    original=wg_root_file(IPTABLES_RULES_V4)
+    persisted=wg_persisted_plan(original,cfg,obsolete)
+    if not runner.run(["iptables-restore","--test"],input_text=persisted,check=False).ok:
+        raise HardeningError("Proposed saved firewall failed iptables-restore --test")
+    plans=[]
+    for table,chain in WG_CHAINS:
+        rows,policy=wg_chain_read(runner,table,chain)
+        after,owned=wg_chain_plan(cfg,chain,rows,policy,obsolete)
+        plans.append((table,chain,rows,after,owned))
+    return original,persisted,plans
+
+
+def wg_apply_firewall(runner,cfg,plan):
+    original,persisted,plans=plan
+    if wg_root_file(IPTABLES_RULES_V4)!=original:
+        raise HardeningError("Saved firewall changed concurrently")
+    for table,chain,before,after,owned in plans:
+        wg_apply_chain(runner,backup(),table,chain,before,after,owned)
+    if original!=persisted:
+        atomic_write(IPTABLES_RULES_V4,persisted,0o600)
+    if wg_root_file(IPTABLES_RULES_V4)!=persisted:
+        raise HardeningError("Saved VPN firewall read-back failed")
+    for table,chain,_,after,_ in plans:
+        if not wg_rule_equal(wg_chain_read(runner,table,chain)[0],after):
+            raise HardeningError("Live VPN firewall read-back failed")
+
+
+def wg_enable_forwarding(runner):
+    prior=runner.run(["sysctl","-n","net.ipv4.ip_forward"]).stdout.strip()
+    if prior not in ("0","1"): raise HardeningError("IPv4 forwarding state unavailable")
+    if WG_FORWARD_FILE.exists() or WG_FORWARD_FILE.is_symlink():
+        existing=wg_root_file(WG_FORWARD_FILE)
+        if existing.strip() not in ("net.ipv4.ip_forward = 1","net.ipv4.ip_forward = 1\n# IPv6 forwarding left unchanged"):
+            raise HardeningError("Custom WireGuard sysctl file; review manually")
+    desired="net.ipv4.ip_forward = 1\n# IPv6 forwarding left unchanged\n"
+    atomic_write(WG_FORWARD_FILE,desired,0o644)
+    if wg_root_file(WG_FORWARD_FILE)!=desired:raise HardeningError("IPv4 forwarding persistence read-back failed")
+    if prior!="1":
+        runner.run(["sysctl","-w","net.ipv4.ip_forward=1"])
+        backup().register_undo("restore IPv4 forwarding",lambda:runner.run(["sysctl","-w","net.ipv4.ip_forward="+prior]))
+    if runner.capture(["sysctl","-n","net.ipv4.ip_forward"])!="1":
+        raise HardeningError("IPv4 forwarding read-back failed")
+
+
+def wg_udp_ports(runner):
+    ports=set()
+    sockets=runner.run(["ss","-H","-lun"])
+    # UDP rows use UNCONN/ESTAB, not TCP's LISTEN.
+    for line in sockets.stdout.splitlines():
+        fields=line.split()
+        if len(fields)<5 or not fields[1].isdigit() or not fields[2].isdigit():
+            raise HardeningError("UDP socket ownership could not be inspected")
+        match=re.search(r":([0-9]+)$",fields[3])
+        if not match:raise HardeningError("UDP local port could not be parsed")
+        ports.add(int(match.group(1)))
+    return ports
+
+
+def wg_obsolete_port(runner,current):
+    value=prompt_input("Old UDP port to retire (0 = keep other ports)",default="0",
+                       validate=lambda v:v.isdigit() and 0<=int(v)<=65535 and (int(v)==0 or int(v)!=current))
+    old=int(value)
+    if not old:return None
+    if old in wg_udp_ports(runner):
+        raise HardeningError("Old UDP port is still held by a socket; retain it")
+    if not prompt_yes_no(f"Remove only exact unrestricted UDP/{old} allows from both IPv4 firewalls?",default=False):
+        return None
+    return old
+
+
+def wg_transfer_counters(runner,iface):
+    result=runner.run(["wg","show",iface,"transfer"],check=False)
+    if not result.ok:return None
+    counters={}
+    try:
+        for line in result.stdout.splitlines():
+            key,rx,tx=line.split()
+            if not wg_public_key(key) or key in counters or min(int(rx),int(tx))<0:return None
+            counters[key]=(int(rx),int(tx))
+    except ValueError:return None
+    return counters
+
+
+def wg_peer_test(runner,cfg):
+    before=wg_transfer_counters(runner,cfg["iface"])
+    print("  Reconnect an authorized client. Open https://1.1.1.1 or an ordinary website.")
+    print("  For an IPv4 full tunnel, verify the public IPv4 address matches this VPS.")
+    print("  IPv6 is not tunneled by this IPv4 gateway; review IPv6 on the client.")
+    if not prompt_yes_no("Did the client actually reach the internet through this VPS?",default=False):
+        return evidence("Client connectivity","End-to-end client test still required","REVIEW")
+    times=runner.run(["wg","show",cfg["iface"],"latest-handshakes"],check=False)
+    after=wg_transfer_counters(runner,cfg["iface"])
+    try:
+        recent={row.split()[0] for row in times.stdout.splitlines()
+                if 0<=time.time()-int(row.split()[1])<=180 and int(row.split()[1])>0}
+    except (IndexError,ValueError):
+        recent=set()
+    both={key for key in before.keys()&after.keys()
+          if after[key][0]>before[key][0] and after[key][1]>before[key][1]} if before is not None and after is not None else set()
+    if not times.ok or not (recent&both&cfg["peers"].keys()):
+        return evidence("Client connectivity","Operator reported success; fresh handshake and increasing two-way transfer not corroborated","REVIEW")
+    return evidence("Client connectivity","Recent handshake and increasing two-way counters observed; operator confirmed internet test","OPERATOR")
+
+
+def wg_result(runner,cfg,status):
+    client=wg_peer_test(runner,cfg)
+    return outcome(status,"REVIEW" if client["status"]=="REVIEW" else "VERIFIED",
+                   evidence("WireGuard runtime","Interface, listen port, server key, peers and tunnel address match saved configuration"),
+                   evidence("IPv4 firewall","Exact scoped live/saved accepts and NAT verified; existing rejection retained"),
+                   evidence("Persistence","Existing firewall file validated; actual reboot remains a separate operator test","MANUAL"),
+                   client)
+
+
+def wg_repair(runner,info,path,text,cfg):
+    wg_firewall_preflight(runner,info)
+    wg_check_overlap(runner,cfg,existing=True)
+    public=wg_verify_runtime(runner,cfg)
+    if runner.capture(["systemctl","is-enabled","wg-quick@"+cfg["iface"]])!="enabled":
+        raise HardeningError("WireGuard boot unit is not enabled; review its ownership manually")
+    print_cloud_guidance(info,[(f"udp/{cfg['port']}","WireGuard")])
+    if not prompt_yes_no("Cloud UDP port allowed, no concurrent firewall edits, tested recovery console?",default=False):
+        return outcome("skipped / network prerequisites unconfirmed","SKIPPED")
+    old=wg_obsolete_port(runner,cfg["port"])
+    plan=wg_plan_firewall(runner,cfg,old)
+    if not prompt_yes_no("Apply scoped IPv4 rules and remove only recognized legacy hooks/duplicates?",default=False):
+        return outcome("skipped / repair declined","SKIPPED")
+    wg_apply_firewall(runner,cfg,plan)
+    wg_enable_forwarding(runner)
+    if cfg["legacy_hooks"]:
+        if wg_root_file(path,private=True)!=text: raise HardeningError("WireGuard config changed concurrently")
+        new="\n".join(line for line in text.splitlines() if not re.match(r"^\s*Post(?:Up|Down)\s*=",line))+"\n"
+        atomic_write(path,new,0o600)
+        updated=wg_parse_config(wg_root_file(path,private=True),cfg["iface"],cfg["phys_iface"])
+        if updated["legacy_hooks"] or updated["peers"]!=cfg["peers"] or updated["private_key"]!=cfg["private_key"]:
+            raise HardeningError("WireGuard hook migration read-back failed")
+    wg_verify_runtime(runner,cfg)
+    return wg_result(runner,cfg,"WireGuard firewall reconciled; existing server key and peers preserved")
+
+
+def wg_peer_edit(runner,path,text,cfg,public,action):
+    # Raw peer mutation only for simple managed peer blocks. This intentionally
+    # refuses custom credentials, preshared keys, routing and configuration drift.
+    peers=dict(cfg["peers"])
+    if action=="2":
+        net=ipaddress.ip_network(cfg["subnet"])
+        taken=set(peers.values())|{cfg["server_ip"]+"/32"}
+        address=next((str(ip)+"/32" for ip in net.hosts() if str(ip)+"/32" not in taken),None)
+        if address is None: raise HardeningError("No unused client IPv4 address")
+        print("  In the phone WireGuard app, create a tunnel and copy ONLY its public key.")
+        key=prompt_input("Client public key",validate=lambda value:wg_public_key(value) and value not in peers and value!=public)
+        if not prompt_yes_no("Add this client without changing existing peers?",default=False):
+            return outcome("skipped / peer addition declined","SKIPPED")
+        new=text.rstrip()+f"\n\n[Peer]\nPublicKey = {key}\nAllowedIPs = {address}\n"
+        command=["wg","set",cfg["iface"],"peer",key,"allowed-ips",address]
+        undo=["wg","set",cfg["iface"],"peer",key,"remove"]
+        peers[key]=address
+    else:
+        if not peers: return outcome("skipped / no peers to remove","SKIPPED")
+        for index,(key,address) in enumerate(peers.items(),1):
+            print(f"  [{index}] {address}  key ending {key[-8:]}")
+        number=prompt_input("Peer number to remove (0 = cancel)",default="0",validate=lambda v:v.isdigit() and 0<=int(v)<=len(peers))
+        if number=="0":return outcome("skipped / peer removal declined","SKIPPED")
+        key=list(peers)[int(number)-1]; address=peers[key]
+        if prompt_input(f"Type REMOVE {address} to revoke this client")!=f"REMOVE {address}":
+            return outcome("skipped / peer removal declined","SKIPPED")
+        parts=re.split(r"(?m)(?=^\s*\[Peer\]\s*(?:#.*)?$)",text)
+        chosen=[part for part in parts[1:] if re.search(r"(?m)^\s*PublicKey\s*=\s*"+re.escape(key)+r"\s*(?:#.*)?$",part)]
+        if len(chosen)!=1:raise HardeningError("Peer block could not be uniquely identified")
+        new="".join(part for part in parts if part != chosen[0])
+        command=["wg","set",cfg["iface"],"peer",key,"remove"]
+        undo=["wg","set",cfg["iface"],"peer",key,"allowed-ips",address]
+        del peers[key]
+    parsed=wg_parse_config(new,cfg["iface"],cfg["phys_iface"])
+    if (parsed["peers"]!=peers or any(parsed[key]!=cfg[key] for key in ("private_key","port","subnet","server_ip","legacy_hooks"))):
+        raise HardeningError("Proposed peer configuration differs beyond requested edit")
+    if wg_root_file(path,private=True)!=text or wg_live_peers(runner,cfg["iface"])!=cfg["peers"]:
+        raise HardeningError("Concurrent WireGuard configuration change")
+    atomic_write(path,new,0o600)
+    if wg_root_file(path,private=True)!=new:raise HardeningError("Peer configuration read-back failed")
+    runner.run(command)
+    backup().register_undo("restore previous peer membership",lambda:runner.run(undo))
+    wg_verify_runtime(runner,parsed)
+    if action=="2":
+        print(f"  Client address: {address}\n  Server public key: {public}\n  Endpoint: <VPS public address>:{cfg['port']}\n  AllowedIPs: 0.0.0.0/0 | DNS: 1.1.1.1 | Keepalive: 25")
+        print("  Client keeps its own private key. IPv6 is not tunneled.")
+    return outcome("Peer membership updated; saved and live configurations match","VERIFIED",
+                   evidence("Peer membership","Requested membership verified without changing other peers or server key"),
+                   evidence("Connectivity","Independent client test and reboot still required","MANUAL"))
+
+
+def setup_wireguard(runner: CommandRunner, opts: RunOptions, info: SystemInfo,
+                    ssh_port: str, notifier: TelegramNotifier) -> ModuleOutcome:
+    if opts.skip_wireguard or not prompt_yes_no("Set up or maintain WireGuard VPN?",default=True):
+        return outcome("skipped / WireGuard declined","SKIPPED")
+    log().section("WireGuard · IPv4 VPN")
+    active=runner.run(["wg","show","interfaces"]).stdout.split() if runner.exists("wg") else []
+    if active:
+        if len(active)!=1 or not wg_name(active[0]):
+            raise HardeningError("Multiple or custom WireGuard interfaces; retain them and review manually")
+        path=WG_DIR/(active[0]+".conf")
+        text=wg_root_file(path,private=True)
+        cfg=wg_parse_config(text,active[0],wg_default_interface(runner))
+        public=wg_verify_runtime(runner,cfg)
+        print(f"  {cfg['iface']} · UDP/{cfg['port']} · {len(cfg['peers'])} peer(s)")
+        print("  [1] Verify/repair firewall and persistence\n  [2] Add phone/device peer\n  [3] Remove peer\n  [4] List peers\n  [0] Back")
+        choice=selection_prompt("VPN maintenance",("0","1","2","3","4"),"0")
+        if choice=="0":return outcome("skipped / no changes","SKIPPED")
+        if choice=="4":
+            for index,(key,address) in enumerate(cfg["peers"].items(),1):
+                print(f"  [{index}] {address}  key ending {key[-8:]}")
+            return outcome("existing peer membership inspected; no changes","PRESERVED",evidence("Peers","Saved and live membership match"))
+        if choice=="1":return wg_repair(runner,info,path,text,cfg)
+        return wg_peer_edit(runner,path,text,cfg,public,choice)
+    if WG_DIR.exists() and (WG_DIR.is_symlink() or any(WG_DIR.iterdir())):
+        raise HardeningError("Existing inactive WireGuard files retained; start/reconcile existing configuration manually")
+    wg_firewall_preflight(runner,info)
+    net=prompt_input("Private WireGuard IPv4 subnet",default=DEFAULT_WG_SUBNET)
+    port=prompt_input("WireGuard UDP port",default=str(DEFAULT_WG_PORT),
+                      validate=lambda v:v.isdigit() and 1<=int(v)<=65535)
+    iface=prompt_input("WireGuard interface",default=DEFAULT_WG_INTERFACE,validate=wg_name)
+    try:
+        subnet=ipaddress.IPv4Network(net,strict=True)
+        cfg=wg_config_values(iface,f"{subnet.network_address+1}/{subnet.prefixlen}",port,wg_default_interface(runner))
+    except ValueError:raise HardeningError("Enter a valid private network address with CIDR")
+    cfg["peers"]={}
+    wg_check_overlap(runner,cfg)
+    if cfg["port"] in wg_udp_ports(runner):raise HardeningError("Requested UDP port already has a listener")
+    if runner.capture(["systemctl","is-active","wg-quick@"+iface])=="active" or runner.capture(["systemctl","is-enabled","wg-quick@"+iface])=="enabled":
+        raise HardeningError("Existing service state retained")
+    print_cloud_guidance(info,[(f"udp/{port}","WireGuard")])
+    if not prompt_yes_no("Cloud UDP port allowed, subnet free, tested recovery console and no concurrent firewall edits?",default=False):
+        return outcome("skipped / network prerequisites not confirmed","SKIPPED")
+    plan=wg_plan_firewall(runner,cfg)
+    if not runner.exists("wg"):
+        runner.run(["apt-get","update","-qq"])
+        runner.run(["apt-get","install","-y","-qq","wireguard","wireguard-tools"])
+    key=runner.capture(["wg","genkey"])
+    if not wg_public_key(key):raise HardeningError("Server key generation failed")
+    cfg["private_key"]=key
+    public=runner.capture(["wg","pubkey"],input_text=key+"\n")
+    if not wg_public_key(public):raise HardeningError("Server public key derivation failed")
+    print("  Create a tunnel in the phone app. Enter its public key only, or add a peer later.")
+    client=prompt_input("Client public key (0 = later)",default="0",validate=lambda v:v=="0" or (wg_public_key(v) and v!=public))
+    if client!="0":
+        net=ipaddress.ip_network(cfg["subnet"])
+        address=str(net.network_address+2)+"/32"
+        cfg["peers"][client]=address
+    # Take directory snapshot before creation. Package installation may create
+    # an empty /etc/wireguard; never replace a preexisting nonempty directory.
+    if WG_DIR.exists() and (WG_DIR.is_symlink() or any(WG_DIR.iterdir())):raise HardeningError("WireGuard configuration appeared during setup")
+    backup().backup_file(WG_DIR)
+    WG_DIR.mkdir(mode=0o700,exist_ok=True)
+    os.chmod(WG_DIR,0o700)
+    path=WG_DIR/(iface+".conf")
+    text=f"# VPS Guard managed WireGuard IPv4 gateway\n[Interface]\nAddress = {cfg['server_ip']}/{cfg['prefixlen']}\nListenPort = {port}\nMTU = 1420\nPrivateKey = {key}\n"
+    for peer,address in cfg["peers"].items():
+        text+=f"\n[Peer]\nPublicKey = {peer}\nAllowedIPs = {address}\n"
+    atomic_write(path,text,0o600)
+    if wg_root_file(path,private=True)!=text:raise HardeningError("New WireGuard config read-back failed")
+    wg_apply_firewall(runner,cfg,plan)
+    wg_enable_forwarding(runner)
+    unit="wg-quick@"+iface
+    backup().register_undo("disable new WireGuard service",lambda:runner.run(["systemctl","disable","--now",unit]))
+    runner.run(["systemctl","enable","--now",unit])
+    wg_verify_runtime(runner,cfg)
+    print(f"  Server public key: {public}\n  Endpoint: <VPS public address>:{port}")
+    if cfg["peers"]: print(f"  Client address: {next(iter(cfg['peers'].values()))} | AllowedIPs: 0.0.0.0/0 | DNS: 1.1.1.1 | Keepalive: 25")
+    return wg_result(runner,cfg,"IPv4 WireGuard gateway configured; reboot test remains required")
 
 
 # ---------------------------------------------------------------------------
@@ -5071,7 +5333,7 @@ MODULES = {
     "telegram": "Optional notifications and sandboxed read-only bot",
     "crowdsec": "Optional intrusion detection; trusted package sources only",
     "livepatch": "Guidance only: Ubuntu Livepatch via official Pro client",
-    "wireguard": "Experimental: new VPN, preserve existing keys/configuration",
+    "wireguard": "Experimental IPv4 VPN: scoped firewall repair and peer management",
     "fwknop": "Guidance only: SPA deferred pending future VM validation",
     "totp": "Optional per-local-admin SSH key + TOTP enrollment and guarded activation",
     "luks": "Experimental: create only a new file-backed lab LUKS volume",
@@ -5131,7 +5393,7 @@ BEGINNER_MODULES = {
     "telegram": "Optional alerts to a Telegram account. Requires a bot token/chat ID; keep them private and never paste them into public logs.",
     "crowdsec": "Alternative intrusion prevention using trusted packages. Choose instead of Fail2ban; existing engines must be reviewed separately.",
     "livepatch": "Ubuntu live kernel patching information only. Requires a suitable Ubuntu Pro subscription; no subscription is attached by this script.",
-    "wireguard": "Experimental private VPN. Adds network configuration; use a separate lab snapshot and check allowed cloud ports and routes.",
+    "wireguard": "Experimental IPv4 VPN on supported raw iptables-persistent hosts. Repair port/forwarding/NAT and manage device public keys; use a separate lab snapshot.",
     "fwknop": "Single-packet authorization information only; automatic access restrictions are disabled in this release.",
     "totp": "Enroll one local administrator in authenticator-based SSH MFA; require key plus code, verified unaffected recovery administrator and timed rollback. Lab validation required.",
     "luks": "Experimental encryption of a NEW lab file image only, never existing disks. Save recovery keys separately; losing them may lose access to data.",
@@ -5245,13 +5507,16 @@ def interactive_plan(opts: RunOptions) -> bool:
         print("  [4] Maximum           [5] Docker          [6] Custom")
         print(c("\n  SECURE ACCESS",Colour.CYAN))
         print("  [9] SSH / Firewall    [12] SSH + TOTP      [13] Retire Ubuntu")
-        print("  [16] Rotate TOTP       [17] Local accounts")
+        print("  [16] Rotate TOTP       [17] Local accounts    [18] WireGuard VPN")
         print(c("\n  MONITOR",Colour.CYAN))
         print("  [10] Telegram bot     [14] Daily report    [15] Health now")
         print(c("\n  INSPECT",Colour.CYAN))
         print("  [7] Security audit    [8] Beginner guide   [11] Last run")
         print("  [0] Exit")
-        choice = selection_prompt("Choose an action", tuple(str(n) for n in range(18)), "0")
+        choice = selection_prompt("Choose an action", tuple(str(n) for n in range(19)), "0")
+        if choice=="18":
+            opts.modules="wireguard";opts.profile="custom"
+            return True
         if choice=="16":
             opts.modules="totp";opts.profile="custom";opts.rotate_totp=True
             return True
@@ -5310,6 +5575,8 @@ class ReadOnlyRunner(CommandRunner):
             or args[:2] in (["systemctl", "is-active"], ["systemctl", "is-enabled"])
             or args == ["ufw", "status"] or args == ["ufw", "status", "verbose"]
             or args in (["iptables", "-S", "INPUT"], ["ip6tables", "-S", "INPUT"])
+            or args in (["iptables","-w","5","-S","INPUT"],["iptables","-w","5","-S","FORWARD"],["iptables","-w","5","-t","nat","-S","POSTROUTING"],["wg","show","all","listen-port"],["ip","-j","-4","route","show","default"])
+            or (len(args)==7 and args[:6]==["ip","-j","-4","addr","show","dev"] and wg_name(args[6]))
             or args == ["nft", "list", "ruleset"]
             or args[:2] == ["sysctl", "-n"]
             or args == ["ss", "-H", "-ltn"]
@@ -6681,6 +6948,50 @@ def health_events(runner):
     return rows
 
 
+def vpn_firewall_health(runner):
+    """Aggregate IPv4 policy observations, never print tunnel keys/addresses."""
+    rows=[]
+    add=lambda name,status,detail:rows.append(health_row("Security",name,status,detail))
+    try:
+        result=runner.run(["wg","show","all","listen-port"],check=False)
+        ports=[line.split() for line in result.stdout.splitlines()]
+        if not result.ok:raise HardeningError("WireGuard port query unavailable")
+        if not ports:
+            add("VPN gateway","REVIEW","No running WireGuard interface observed")
+            return rows
+        if len(ports)!=1 or len(ports[0])!=2 or not wg_name(ports[0][0]):
+            add("VPN gateway","REVIEW","Multiple/custom interfaces; inspect policy manually")
+            return rows
+        iface,port=ports[0]
+        addresses=json.loads(runner.run(["ip","-j","-4","addr","show","dev",iface]).stdout)
+        ip4=[f"{entry['local']}/{entry['prefixlen']}" for row in addresses for entry in row["addr_info"] if entry["family"]=="inet"]
+        if len(ip4)!=1:raise HardeningError("Tunnel address unavailable")
+        cfg=wg_config_values(iface,ip4[0],port,wg_default_interface(runner))
+        # Check current exact rules and placement, not merely existence or handshake.
+        for table,chain in WG_CHAINS:
+            current,policy=wg_chain_read(runner,table,chain)
+            expected,_=wg_chain_plan(cfg,chain,current,policy)
+            name={"INPUT":"VPN UDP access","FORWARD":"VPN forwarding","POSTROUTING":"VPN NAT"}[chain]
+            if not wg_rule_equal(current,expected):
+                add(name,"WARN","Expected scoped rule, order or duplicate count differs")
+            else:
+                add(name,"OK","Expected live IPv4 rule placement observed; external path not tested")
+        saved=wg_root_file(IPTABLES_RULES_V4)
+        persisted=wg_persisted_plan(saved,cfg)
+        enabled=runner.capture(["systemctl","is-enabled","netfilter-persistent"])=="enabled"
+        unit_enabled=runner.capture(["systemctl","is-enabled","wg-quick@"+iface])=="enabled"
+        if not enabled or not unit_enabled or persisted!=saved:
+            add("VPN firewall persistence","WARN","Saved rules or enabled service do not match target policy")
+        else:
+            add("VPN firewall persistence","OK","Expected saved rules and boot enablement observed")
+        forward=runner.capture(["sysctl","-n","net.ipv4.ip_forward"])
+        add("VPN IPv4 forwarding setting","OK" if forward=="1" else "WARN" if forward=="0" else "UNKNOWN",
+            "Enabled" if forward=="1" else "Not verified enabled")
+    except (HardeningError,OSError,ValueError,TypeError,KeyError,IndexError):
+        add("VPN gateway policy","REVIEW","One or more live/saved observations unavailable or custom; inspect locally")
+    return rows
+
+
 def health_optional_services(runner,info):
     rows=[]
     for binary,service,name in (("aa-status","apparmor","AppArmor service"),("auditctl","auditd","Auditd service")):
@@ -6703,6 +7014,7 @@ def health_optional_services(runner,info):
             recent=sum(0<t<=time.time() and time.time()-t<=86400 for t in times)
             rows.append(health_row("Activity","VPN handshakes","INFO",f"{recent}/{len(times)} peers observed in last 24h; idle peers may be normal"))
         else: rows.append(health_row("Activity","VPN handshakes","INFO","No configured peers observed"))
+        rows.extend(vpn_firewall_health(runner))
     if info.has_docker:
         data=runner.run(HEALTH_DOCKER,check=False)
         if data.ok:
