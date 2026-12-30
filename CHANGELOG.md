@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.3.2 — WireGuard stabilization candidate
+
+- Fix reported OCI forwarding rejection before VPN accepts and runtime listen port/persistent UDP-rule drift; use one existing iptables-persistent owner, targeted live/saved edits, exact legacy duplicate/hook removal, link-local exclusion and validated read-back without flushing or wholesale firewall saves.
+- Add menu 18 for a new IPv4 gateway, targeted repair, client public-key addition, revocation and local peer listing. Preserve existing server private key, other peers and SSH configuration. New clients generate private keys on their own device. Unsupported UFW/custom/container/routing configurations require manual review.
+- Require an independent internet test plus recent handshake and increasing bidirectional counters before indicating connectivity verified; reboot and cloud path remain manual acceptance gates.
+- Add privacy-preserving VPN policy observations to the daily report; rerun health setup to update the installed agent.
+- 297 local regression tests executed (295 passed, 2 environment-dependent skips). No real WireGuard/iptables commands or cloud VM operations run in the developer workspace. CI and live acceptance remain pending; see docs/WIREGUARD.md.
+
 ## v4.3.1 — One-run retirement, smart daily report and post-implementation explanations
 
 - Preserve and verify already-enrolled personal MFA; no routine regeneration or fallback prompt. When exact managed MFA belongs to Ubuntu, transfer to a new/separately existing protected personal enrollment with timed auth rollback, negative key-only test and positive shell/sudo verification. Never copy an old seed. Custom policy refuses automation.
